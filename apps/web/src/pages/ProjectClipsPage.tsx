@@ -1,3 +1,5 @@
+import {MemePicker, type MemeSettings} from './MemePicker';
+import {TitleEdit} from './TitleEdit';
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
@@ -44,10 +46,11 @@ export const ProjectClipsPage: React.FC = () => {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   // "Meme it — all goals" batch: one auto-edit + export per goal clip (exports run one by one)
   const [batch, setBatch] = useState<{ jobs: string[]; done: number; failed: number } | null>(null);
-  const runMemeItAll = async () => {
-    if (!window.confirm('Auto-edit every goal / gunfight clip (punch zoom, freeze + sticker, instant replay, SFX, captions) and re-export them? This replaces each clip\'s video — you can tweak or reset any clip in the editor afterwards.')) return;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const runMemeItAll = async (settings: MemeSettings) => {
     try {
-      const r = await apiFetch(`/api/v1/projects/${id}/meme-it-all`, { method: 'POST' });
+      const r = await apiFetch(`/api/v1/projects/${id}/meme-it-all`, { method: 'POST', body: JSON.stringify(settings) });
+      if (r.failed) alert(r.failed + ' clips could not be edited.');
       setBatch({ jobs: r.queued.map((q: any) => q.jobId), done: 0, failed: 0 });
     } catch (e: any) {
       alert(e.message || 'Could not start the batch');
@@ -131,32 +134,24 @@ export const ProjectClipsPage: React.FC = () => {
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <input
-            value={project.name}
-            onChange={(e) => setProject({ ...project, name: e.target.value })}
-            onBlur={() =>
-              apiFetch(`/api/v1/projects/${project.id}`, {
-                method: 'PATCH',
-                body: JSON.stringify({ name: project.name }),
-              })
-            }
-            className="font-bold text-sm bg-transparent border-b border-transparent focus:border-[#5b3bb5] outline-none px-1 min-w-0 flex-1 sm:flex-none truncate"
-          />
-          <button
-            onClick={() => navigate(`/editor?projectId=${project.id}`)}
+          <TitleEdit kind="project" id={project.id} value={project.name} onSaved={name=>setProject((x:any)=>({...x,name}))}/>
+          <a
+            href={`/editor?projectId=${project.id}`} target="_blank" rel="noopener"
             className="text-xs font-semibold text-[#5b3bb5] hover:underline shrink-0 whitespace-nowrap"
           >
             <span className="sm:hidden">Edit</span>
             <span className="hidden sm:inline">Edit original video</span>
-          </button>
+          </a>
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {clips.length > 0 && project.status === 'done' && (
+            <>
+            {pickerOpen && <MemePicker batch close={() => setPickerOpen(false)} apply={runMemeItAll} />}
             <button
-              onClick={runMemeItAll}
+              onClick={() => setPickerOpen(true)}
               disabled={!!batch && batch.done + batch.failed < batch.jobs.length}
-              title="Auto-edit and export every goal / gunfight clip"
+              title="Choose a meme format for all clips"
               className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-amber-500 to-pink-600 disabled:opacity-80"
             >
               {batch && batch.done + batch.failed < batch.jobs.length
@@ -165,6 +160,7 @@ export const ProjectClipsPage: React.FC = () => {
                 ? `✨ Done ${batch.done}/${batch.jobs.length}${batch.failed ? ` · ${batch.failed} failed` : ''}`
                 : '✨ Meme it — all clips'}
             </button>
+            </>
           )}
           <button
             aria-label="Share project"
@@ -185,6 +181,15 @@ export const ProjectClipsPage: React.FC = () => {
       </header>
 
       {/* Processing Progress Banner if Pipeline Still Running */}
+      {project.status === 'failed' && (
+        <div role="alert" className="bg-purple-950 text-white px-4 py-4">
+          <strong>Clipping stopped</strong>
+          <p>{Number(project.error_code) === 4010
+            ? 'KlipForge could not load the source video with audio. Check the link or upload the original file from Home.'
+            : 'Processing failed. Check your video source and try again.'}</p>
+          {project.error_code && <small>Error {project.error_code}</small>}
+        </div>
+      )}
       {project.status !== 'done' && project.status !== 'failed' && (
         <div className="bg-purple-950 text-white px-4 sm:px-6 py-3 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-3">
@@ -252,12 +257,12 @@ export const ProjectClipsPage: React.FC = () => {
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => navigate(`/editor?projectId=${project.id}`)}
+                <a
+                  href={`/editor?projectId=${project.id}`} target="_blank" rel="noopener"
                   className="px-3 py-1.5 rounded-lg bg-white text-[#5b3bb5] text-xs font-bold"
                 >
                   Try now
-                </button>
+                </a>
                 <button onClick={() => setPromoDismissed(true)}>
                   <X className="w-4 h-4 text-purple-200" />
                 </button>
@@ -470,22 +475,7 @@ export const ProjectClipsPage: React.FC = () => {
                               <span className="text-xs font-extrabold text-[#5b3bb5]">
                                 #{idx + 1}
                               </span>
-                              <input
-                                value={clip.title}
-                                onChange={(e) => {
-                                  const next = clips.map((c) =>
-                                    c.id === clip.id ? { ...c, title: e.target.value } : c
-                                  );
-                                  setProject({ ...project, clips: next });
-                                }}
-                                onBlur={() =>
-                                  apiFetch(`/api/v1/clips/${clip.id}`, {
-                                    method: 'PATCH',
-                                    body: JSON.stringify({ title: clip.title }),
-                                  })
-                                }
-                                className="text-base font-bold bg-transparent border-b border-transparent focus:border-[#5b3bb5] outline-none w-full"
-                              />
+                              <TitleEdit kind="video" id={clip.id} value={clip.title} onSaved={title=>setProject((x:any)=>({...x,clips:x.clips.map((c:any)=>c.id===clip.id?{...c,title}:c)}))}/>
                             </div>
 
                             {/* Labels / Tags */}
@@ -562,19 +552,19 @@ export const ProjectClipsPage: React.FC = () => {
                           >
                             <Sparkles className="w-3.5 h-3.5" /> AI Enhance (1080p Render)
                           </button>
-                          <button
-                            onClick={() => navigate(`/editor?clipId=${clip.id}`)}
+                          <a
+                            href={`/editor?clipId=${clip.id}`} target="_blank" rel="noopener"
                             className="p-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-600"
                             title="Translate / Dub in Editor"
                           >
                             <Languages className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => navigate(`/editor?clipId=${clip.id}`)}
+                          </a>
+                          <a
+                            href={`/editor?clipId=${clip.id}`} target="_blank" rel="noopener"
                             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-semibold"
                           >
                             <Scissors className="w-3.5 h-3.5" /> Edit
-                          </button>
+                          </a>
                         </div>
 
                         {/* Editable Inline Transcript */}

@@ -317,7 +317,7 @@ export async function publishRoutes(app: FastifyInstance) {
     let totalComments = 0;
     let totalShares = 0;
 
-    const posts = jobs.map((j) => {
+    const posts = jobs.map((j: import('@prisma/client').Prisma.PublishJobGetPayload<{include:{post_metrics:true,social_account:true,final_video:{include:{clip:true}}}}>) => {
       const m = j.post_metrics[0] || { views: 0, likes: 0, comments: 0, shares: 0 };
       totalViews += m.views;
       totalLikes += m.likes;

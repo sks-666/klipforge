@@ -1,3 +1,4 @@
+import {SocialAccounts} from './SocialAccounts';
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
@@ -234,39 +235,7 @@ export const SettingsLayout: React.FC = () => {
           </div>
         )}
 
-        {section === 'social-accounts' && (
-          <div className="space-y-6 bg-white dark:bg-zinc-900 p-4 sm:p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800">
-            <h2 className="text-lg font-bold">Connected Social Accounts</h2>
-            <div className="grid sm:grid-cols-2 gap-4">
-              {['TikTok', 'YouTube', 'Instagram', 'Facebook Page', 'X (Twitter)', 'LinkedIn'].map(
-                (platform, idx) => (
-                  <div
-                    key={platform}
-                    className="p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center justify-between"
-                  >
-                    <div>
-                      <p className="text-sm font-semibold flex items-center gap-1.5">
-                        {platform}
-                        {isFree && idx > 0 && (
-                          <span title="Upgrade to unlock more accounts">
-                            <Lock className="w-3.5 h-3.5 text-amber-500" />
-                          </span>
-                        )}
-                      </p>
-                      <p className="text-[11px] text-zinc-500">Not connected</p>
-                    </div>
-                    <button
-                      onClick={() => (isFree && idx > 0 ? setUpgradeModalOpen(true) : alert(`Connecting ${platform} OAuth...`))}
-                      className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold hover:bg-zinc-50"
-                    >
-                      Connect
-                    </button>
-                  </div>
-                )
-              )}
-            </div>
-          </div>
-        )}
+        {section === 'social-accounts' && <SocialAccounts/>}
 
         {section === 'credit-history' && (
           <div className="space-y-6 bg-white dark:bg-zinc-900 p-4 sm:p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800">

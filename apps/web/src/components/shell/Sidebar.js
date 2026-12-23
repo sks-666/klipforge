@@ -1,12 +1,14 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Home, FolderKanban, Download, Calendar, BarChart3, Palette, Share2, Sparkles, BookOpen, Bot, ChevronDown, Check, Plus, Settings, KeyRound, X, } from 'lucide-react';
+import { Home, Radio, FolderKanban, Send, Download, Calendar, BarChart3, Palette, Share2, Sparkles, BookOpen, Bot, ChevronDown, Check, Plus, Settings, KeyRound, X, } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 const NAV_ITEMS = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'projects', label: 'Projects', icon: FolderKanban },
+    { id: 'live', label: 'Live Clipping', icon: Radio },
     { id: 'exported', label: 'Exported', icon: Download },
+    { id: 'publish', label: 'Publish', icon: Send },
     { id: 'calendar', label: 'Calendar', icon: Calendar },
     { id: 'analytics', label: 'Analytics', icon: BarChart3 },
     { id: 'brand-kit', label: 'Brand kit', icon: Palette },
@@ -23,7 +25,7 @@ export const Sidebar = () => {
     const [wsMenuOpen, setWsMenuOpen] = useState(false);
     const handleNav = (tab) => {
         setActiveTab(tab);
-        navigate('/workspace');
+        navigate(tab === 'live' ? '/workspace?tab=live' : '/workspace');
     };
     const initial = activeWorkspace?.name?.charAt(0).toUpperCase() || 'K';
     return (

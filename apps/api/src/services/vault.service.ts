@@ -22,6 +22,7 @@ export interface VaultItem {
   kind: 'video' | 'image' | 'gif' | 'audio';
   mime: string;
   category: VaultCategory;
+  master?:string; bin?: string;
   tags: string[];
   durationSec: number;
   width: number;
@@ -67,7 +68,7 @@ export function vaultMediaRefs(workspaceId: string, ids: string[]): Record<strin
     const it = items.find((x) => x.id === id);
     if (!it) continue;
     out[id] = {
-      path: vaultFilePath(workspaceId, it),
+      path: it.master ? path.join(vaultDir(workspaceId),path.basename(it.master)) : vaultFilePath(workspaceId,it),
       kind: it.kind,
       width: it.width,
       height: it.height,
@@ -218,7 +219,7 @@ export const mimeFor = (file: string) => MIME[path.extname(file).toLowerCase()] 
 
 export async function addVaultFile(params: {
   workspaceId: string;
-  data: Buffer;
+  data: Buffer|string;
   filename: string;
   name?: string;
   category?: VaultCategory;
@@ -232,7 +233,8 @@ export async function addVaultFile(params: {
   fs.mkdirSync(dir, { recursive: true });
   const file = `${id}${ext}`;
   const full = path.join(dir, file);
-  fs.writeFileSync(full, params.data);
+  if(typeof params.data==='string')fs.copyFileSync(params.data,full);
+  else fs.writeFileSync(full, params.data);
   let probe;
   let finalPath = full;
   try {
@@ -269,7 +271,7 @@ export async function addVaultFile(params: {
 export function updateVaultItem(
   workspaceId: string,
   id: string,
-  patch: Partial<Pick<VaultItem, 'name' | 'category' | 'tags' | 'hotkey' | 'favorite'>>
+  patch: Partial<Pick<VaultItem, 'name' | 'category' | 'tags' | 'hotkey' | 'favorite' | 'bin' | 'master'>>
 ): VaultItem | null {
   const items = readVault(workspaceId);
   const idx = items.findIndex((x) => x.id === id);
@@ -291,6 +293,7 @@ export function deleteVaultItem(workspaceId: string, id: string): boolean {
   if (!it) return false;
   const full = vaultFilePath(workspaceId, it);
   if (fs.existsSync(full)) fs.unlinkSync(full);
+  if(it.master) fs.rmSync(path.join(vaultDir(workspaceId),path.basename(it.master)),{force:true});
   writeVault(
     workspaceId,
     items.filter((x) => x.id !== id)

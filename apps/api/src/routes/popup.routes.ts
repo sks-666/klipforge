@@ -24,7 +24,7 @@ export async function popupRoutes(app: FastifyInstance) {
     const seen = await prisma.popupSeen.findMany({
       where: { user_id: req.user.userId },
     });
-    const seenSet = new Set(seen.map((s) => s.popup_key));
+    const seenSet = new Set(seen.map((s: import('@prisma/client').PopupSeen) => s.popup_key));
 
     return {
       code: 2000,

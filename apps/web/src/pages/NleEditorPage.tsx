@@ -1,3 +1,5 @@
+import {MemePicker, type MemeSettings} from './MemePicker';
+import {TitleEdit} from './TitleEdit';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -37,7 +39,7 @@ import { AddMediaSheet, MEDIA_DRAG_TYPE, MediaPick, PlaceMode } from '../compone
 // =============================================================================================
 type Blend = 'normal' | 'screen' | 'multiply' | 'overlay';
 type Ease = 'linear' | 'easeOut' | 'easeInOut' | 'bounce';
-type Transition = 'none' | 'flash' | 'zoom' | 'whip' | 'glitch';
+type Transition = 'none' | 'flash' | 'zoom' | 'whip' | 'glitch' | 'dissolve' | 'wipe';
 interface Keyframe { t: number; x: number; y: number; scale: number; rotation: number; opacity: number; ease?: Ease }
 const EASE_FN: Record<Ease, (u: number) => number> = {
   linear: (u) => u,
@@ -53,29 +55,37 @@ const EASE_FN: Record<Ease, (u: number) => number> = {
 };
 const TRANSITION_SPAN: [number, number] = [0.12, 0.28];
 interface BaseSegment {
-  id: string; kind: 'source' | 'asset' | 'freeze'; assetId?: string; srcIn: number; srcOut: number;
-  speed: number; preservePitch: boolean; freezeDur?: number; freezeOf?: 'source' | 'asset'; muted?: boolean;
+  id: string; kind: 'source' | 'asset' | 'freeze'; assetId?: string; repairOffset?:number; srcIn: number; srcOut: number;
+  speed: number; preservePitch: boolean; freezeDur?: number; freezeOf?: 'source' | 'asset'; muted?: boolean; audioCut?: number; endSpeed?: number;
   transitionIn?: Transition;
 }
 interface Chroma { enabled: boolean; color: string; similarity: number; smoothness: number; spill: number }
 interface OverlayItem {
   id: string; track: 2 | 3 | 4; assetId: string; start: number; end: number; assetIn: number;
-  keyframes: Keyframe[]; blend: Blend; fullFrame?: boolean; chroma?: Chroma;
+  keyframes: Keyframe[]; blend: Blend; fullFrame?: boolean; angle?: boolean; mask?: 'ellipse'|'rectangle';
+  roto?:{smooth?:number;keys:Array<{t:number;hidden?:boolean;points:[number,number][]}>;invert:boolean;feather:number}; chroma?: Chroma;
 }
-interface AudioItem { id: string; track: 2 | 3 | 4; assetId: string; start: number; end: number; assetIn: number; gainDb: number; linkedTo?: string }
+interface AudioItem { id: string; track: 2 | 3 | 4; assetId: string; start: number; end: number; assetIn: number; gainDb: number; levels?: {t:number;v:number}[]; linkedTo?: string }
 interface CameraKey { t: number; scale: number; x: number; y: number; shake: number }
 interface Cue {
   id: string; text: string; style: any; color?: string; size: number; startSec: number; endSec: number;
   yFrac: number; xFrac?: number; anim: any; left?: { text: string; color: string }; right?: { text: string; color: string };
 }
 interface Timeline {
-  version: 1; fps: number; width: 1080; height: 1920;
-  canvas: { mode: 'pillarbox' | 'fill'; blur: number; dim: number; fgScale: number; fgY: number; fillX: number };
+  color?: { exposure: number; contrast: number; warmth: number; saturation: number; hue: number };
+  mix?: { volume: number; bass: number; treble: number; compressor: boolean; denoise: boolean; lufs: number };
+  output?: { fadeIn: number; fadeOut: number; mbps: number; rate: 'auto'|'cbr'|'vbr'; blend: boolean; flow?:boolean; rec709?:boolean };
+  lut?: {name:string; cube:string};
+  angles?: Array<{assetId:string;offset:number}>;
+  stage?: 'Assembly'|'Rough cut'|'Fine cut'|'Picture lock';
+
+  version: 1; fps: number; width: number; height: number;
+  canvas: { mode: 'pillarbox' | 'fill'; blur: number; dim: number; fgScale: number; fgY: number; fillX: number; repair?: {x:number;y:number;width:number;height:number}; trim?: {edge:'top'|'bottom'|'left'|'right';percent:number} };
   base: BaseSegment[]; overlays: OverlayItem[]; audio: AudioItem[]; camera: CameraKey[];
   baseAudio: { gainDb: number; duck: boolean; duckDb: number }; captions: Cue[];
 }
 interface VaultItem {
-  id: string; name: string; url: string; kind: 'video' | 'image' | 'gif' | 'audio'; category: string; tags: string[];
+  id: string; name: string; url: string; kind: 'video' | 'image' | 'gif' | 'audio'; category: string; bin?: string; tags: string[];
   durationSec: number; width: number; height: number; hasAudio: boolean; hasAlpha: boolean; peakDb: number;
   hotkey: number | null; favorite: boolean;
 }
@@ -89,11 +99,21 @@ type Selection =
 // =============================================================================================
 // Pure timeline helpers
 // =============================================================================================
-const PW = 540; // preview canvas size (half of 1080x1920)
-const PH = 960;
+const frames = [
+  ['9:16',1080,1920],['16:9',1920,1080],['1:1',1080,1080],['4:5',1080,1350],['2.39:1',1920,804],
+  ['9:16',720,1280],['16:9',1280,720],['16:9 UHD',3840,2160],['9:16 UHD',2160,3840]
+] as const;
+const timecode = (time:number, fps:number) => {
+  const n=Math.round(time*fps);
+  return [Math.floor(n/(fps*3600)),Math.floor(n/(fps*60))%60,Math.floor(n/fps)%60,n%fps]
+    .map(v=>String(v).padStart(2,'0')).join(':');
+};
+const neutral = {exposure:0,contrast:1,warmth:0,saturation:1,hue:0};
+const picture = (t:Timeline) => JSON.stringify([t.width,t.height,t.fps,t.base.map(({audioCut,muted,preservePitch,...v})=>v),t.overlays,t.camera,t.captions,t.canvas]);
+
 const uid = (p: string) => `${p}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
-const segDur = (s: BaseSegment) => (s.kind === 'freeze' ? Math.max(0.1, s.freezeDur || 1) : Math.max(0.05, (s.srcOut - s.srcIn) / s.speed));
+const segDur = (s: BaseSegment) => (s.kind === 'freeze' ? Math.max(0.1, s.freezeDur || 1) : Math.max(0.05, 2*(s.srcOut - s.srcIn) / (s.speed+(s.endSpeed??s.speed))));
 const totalDur = (tl: Timeline) => tl.base.reduce((a, s) => a + segDur(s), 0);
 const fmt = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`;
 const dbToGain = (db: number) => Math.pow(10, db / 20);
@@ -109,7 +129,8 @@ function locate(tl: Timeline, T: number) {
   }
   return { i: 0, seg: tl.base[0], start: 0, local: 0 };
 }
-const mediaTime = (seg: BaseSegment, local: number) => (seg.kind === 'freeze' ? seg.srcIn : seg.srcIn + local * seg.speed);
+const rateAt=(s:BaseSegment,t:number)=>s.speed+((s.endSpeed??s.speed)-s.speed)*clamp(t/segDur(s),0,1);
+const mediaTime=(s:BaseSegment,t:number)=>s.kind==='freeze'?s.srcIn:s.srcIn+t*(s.speed+rateAt(s,t))/2;
 
 function lerpKeys<T extends { t: number }>(keys: T[], t: number, fields: (keyof T)[]): T {
   const k = [...keys].sort((a, b) => a.t - b.t);
@@ -125,6 +146,266 @@ function lerpKeys<T extends { t: number }>(keys: T[], t: number, fields: (keyof 
     }
   }
   return k[k.length - 1];
+}
+type Point=[number,number];
+function pathAt(o:OverlayItem,t:number):Point[]{
+  const keys=o.roto?.keys;
+  if(!keys?.length)return [];
+  const next=keys.findIndex(k=>k.t>=t-1e-7);
+  if(next>=0&&Math.abs(keys[next].t-t)<1e-7)return keys[next].hidden?[]:keys[next].points;
+  if(next<=0){
+    const key=keys[next===0?0:keys.length-1];
+    return key.hidden?[]:key.points;
+  }
+  const a=keys[next-1],b=keys[next],u=(t-a.t)/Math.max(1e-9,b.t-a.t);
+  if(a.hidden)return [];
+  if(b.hidden)return a.points;
+  return a.points.map(([x,y],i)=>[x+u*(b.points[i][0]-x),y+u*(b.points[i][1]-y)]);
+}
+// Sample a closed cardinal spline in normalized image space, matching roto.py.
+function outline(points:Point[],smooth:number):Point[]{
+  if(!smooth || points.length<3)return points;
+  const n=points.length, result:Point[]=[];
+  points.forEach((p,i)=>{
+    const prev=points[(i+n-1)%n], q=points[(i+1)%n], next=points[(i+2)%n];
+    for(let j=0;j<16;j++){
+      const u=j/16, v=1-u;
+      const axis=(k:number)=>v*v*(1+2*u)*p[k]+u*u*(1+2*v)*q[k]+
+        smooth*u*v*(v*(q[k]-prev[k])-u*(next[k]-p[k]))/2;
+      result.push([axis(0),axis(1)]);
+    }
+  });
+  return result;
+}
+type TrackKey = {frame:number;points:Point[];hidden?:boolean};
+type TrackMask = NonNullable<OverlayItem['roto']>;
+
+function TapTracker({o,item,fps,at,close,apply}:{
+  o:OverlayItem;item:VaultItem;fps:number;at:number;close:()=>void;apply:(mask:TrackMask)=>void;
+}){
+  const video=useRef<HTMLVideoElement>(null);
+  const request=useRef<AbortController|null>(null);
+  const duration=Math.max(.01,item.durationSec);
+  const offset=o.assetIn%duration;
+  const last=Math.max(0,Math.ceil(Math.min(o.end-o.start,duration-offset)*fps-1e-6)-1);
+  const [frame,setFrame]=useState(clamp(Math.round((at-o.start)*fps),0,last));
+  const [mask,setMask]=useState<TrackMask|null>(null);
+  const [tap,setTap]=useState<Point|null>(null);
+  const [ready,setReady]=useState(false);
+  const [playing,setPlaying]=useState(false);
+  const [message,setMessage]=useState('Tap a person or object in the video. Tracking starts immediately.');
+  useEffect(()=>()=>request.current?.abort(),[]);
+
+  const seek=(index:number)=>{
+    const el=video.current;
+    if(!el)return;
+    el.pause();
+    el.currentTime=offset+index/fps;
+    setFrame(index);
+  };
+  useEffect(()=>{
+    if(!playing||!video.current)return;
+    const el=video.current;
+    let raf=0;
+    const tick=()=>{
+      const index=Math.floor((el.currentTime-offset)*fps);
+      setFrame(clamp(index,0,last));
+      if(index>=last)el.pause();
+      else raf=requestAnimationFrame(tick);
+    };
+    raf=requestAnimationFrame(tick);
+    return ()=>cancelAnimationFrame(raf);
+  },[playing,fps,last,offset]);
+
+  const detect=async(e:React.PointerEvent<SVGSVGElement>)=>{
+    const el=video.current;
+    if(!el||el.seeking||!ready||request.current||!e.isPrimary||e.button!==0)return;
+    el.pause();
+    const origin=clamp(Math.round((el.currentTime-offset)*fps),0,last);
+    seek(origin);
+    const rect=e.currentTarget.getBoundingClientRect();
+    const point:Point=[clamp((e.clientX-rect.left)/rect.width,0,1),clamp((e.clientY-rect.top)/rect.height,0,1)];
+    const controller=new AbortController();
+    request.current=controller;
+    setMask(null);setTap(point);
+    setMessage('Finding subject on your Mac…');
+    const run=async(index:number,frames:number,reverse:boolean,prompt:{tap:Point}|{points:Point[];hidden:boolean;identity:{start:number;points:Point[]}})=>{
+      const result=await apiFetch<{keys:TrackKey[]}>('/api/v1/vault/'+encodeURIComponent(item.id)+'/track',{
+        method:'POST',signal:controller.signal,
+        body:JSON.stringify({adaptive:true,start:offset+index/fps,fps,frames,reverse,...prompt})
+      });
+      return result.keys;
+    };
+    try{
+      const first=await run(origin,0,false,{tap:point});
+      if(!first.length){setMessage('No clear subject here. Tap closer to the center or choose another frame.');return;}
+      const seed=first[0].points;
+      const keys:TrackMask['keys']=[{t:origin/fps,points:seed}];
+      const snapshot=()=>({keys:[...keys].sort((a,b)=>a.t-b.t),smooth:0,invert:false,feather:0});
+      const identity={start:offset+origin/fps,points:seed};
+      const spacing=Math.max(1,Math.ceil((last+1)/1800));
+      let scanned=1;
+      for(const direction of [1,-1]){
+        let index=origin,points=seed,hidden=false;
+        const target=direction===1?last:0;
+        while(index!==target){
+          setMask(snapshot());
+          setMessage((hidden?'Searching for the subject':'Tracking '+(direction===1?'forward':'backward'))+
+            ' · '+scanned+' of '+(last+1)+' frames');
+          const count=Math.min(Math.abs(target-index),96);
+          const batch=await run(index,count,direction===-1,{points,hidden,identity});
+          if(!batch.length)throw new Error('No frames available. Check the source video.');
+          const final=batch[batch.length-1];
+          for(const [i,k] of batch.entries()){
+            const pos=index+direction*k.frame;
+            const changed=!!k.hidden!==hidden || (i+1<batch.length&&!!batch[i+1].hidden!==!!k.hidden);
+            if(changed || pos===target || (!k.hidden&&Math.abs(pos/fps-keys[keys.length-1].t)*fps>=spacing))
+              keys.push({t:pos/fps,points:k.points,hidden:k.hidden});
+            hidden=!!k.hidden;
+          }
+          points=final.points;
+          scanned+=final.frame;
+          index+=direction*final.frame;
+          if(final.frame<count)break;
+        }
+      }
+      const result=snapshot();
+      if(result.keys.length>2000)throw new Error('Too many changes. Split the overlay and track each section.');
+      let missing=0,returns=0,seen=false;
+      result.keys.forEach((key,i)=>{
+        if(key.hidden)missing+=Math.round((result.keys[i+1]?.t??(last+1)/fps)*fps)-Math.round(key.t*fps);
+        else{
+          if(seen&&result.keys[i-1]?.hidden)returns++;
+          seen=true;
+        }
+      });
+      if(missing>=last&&last>0)throw new Error('No reliable motion match. Tap a clearer frame.');
+      setMask(result);
+      setMessage('Tracked '+(last+1-missing)+' of '+(last+1)+' frames. '+
+        (missing?'Mask hidden on '+missing+' frames. ':'')+(returns?'Found again '+returns+(returns===1?' time.':' times.'):''));
+      seek(0);
+      el.play().catch(()=>setPlaying(false));
+    }catch(err:any){
+      if(!controller.signal.aborted){setMask(null);setMessage(err.message||'Tracking failed. Try another frame.');}
+    }finally{
+      request.current=null;
+      if(!controller.signal.aborted)setTap(null);
+    }
+  };
+  const path=mask?pathAt({...o,roto:mask},frame/fps):[];
+  return <div role="dialog" aria-modal="true" aria-label="Tap to track" className="fixed inset-0 z-[100] bg-zinc-950 flex flex-col p-3 gap-3 text-sm overflow-auto">
+    <header className="flex items-center justify-between gap-2">
+      <button onClick={close} className="p-2">Cancel</button>
+      <strong>Tap to track</strong>
+      <button disabled={!!tap||!mask} className="rounded-lg bg-violet-600 disabled:opacity-40 px-3 py-2" onClick={()=>mask&&apply(mask)}>Apply mask</button>
+    </header>
+    <div className="flex-1 min-h-[140px] [container-type:size] flex items-center justify-center">
+      <div className="relative" style={{width:'min(100cqw,'+(100*item.width/item.height)+'cqh)',aspectRatio:item.width+'/'+item.height}}>
+        <video muted playsInline preload="auto" className="w-full h-full" ref={video} src={API_BASE+item.url}
+          onLoadedMetadata={()=>seek(frame)} onLoadedData={()=>setReady(true)} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
+          onError={()=>setMessage('This video could not be opened. Check the source file.')}/>
+        <svg aria-label="Select tracking subject" className="absolute inset-0 w-full h-full touch-none cursor-crosshair" onPointerDown={detect}>
+          <svg width="100%" height="100%" viewBox="0 0 1 1" preserveAspectRatio="none">
+            {path.length>0&&<polygon points={path.map(p=>p.join(',')).join(' ')} stroke="#58fdd4" vectorEffect="non-scaling-stroke" strokeWidth="2" fill="#58fdd433"/>}
+          </svg>
+          {tap&&<circle cx={tap[0]*100+'%'} cy={tap[1]*100+'%'} r="10" fill="#1116" stroke="white" strokeWidth="2"/>}
+        </svg>
+      </div>
+    </div>
+    {mask&&!tap&&<div className="flex gap-2 items-center justify-center flex-wrap text-xs">
+      <span className={path.length?'text-teal-200':'text-amber-200'}>{path.length?'Subject visible':'Subject missing · mask hidden'}</span>
+      {mask.keys.filter((k,i)=>i>0&&!k.hidden&&mask.keys[i-1].hidden).slice(0,8).map(k=>
+        <button key={k.t} className="bg-zinc-800 rounded px-2 py-1" onClick={()=>seek(Math.round(k.t*fps))}>Review return · {timecode(k.t,fps)}</button>)}
+    </div>}
+    <p role="status" className="flex items-center gap-2 justify-center text-center text-teal-200">{tap&&<Loader2 className="animate-spin shrink-0 w-4 h-4"/>}{message}</p>
+    <fieldset disabled={!!tap||!ready} className="mx-auto w-full max-w-3xl min-w-0 flex gap-3 items-center pb-3">
+      <button className="rounded bg-zinc-800 px-3 py-2" onClick={()=>{
+        if(playing)video.current?.pause();
+        else {if(frame>=last)seek(0);video.current?.play().catch(()=>setPlaying(false));}
+      }}>{playing?'Pause':'Play'}</button>
+      <input aria-label="Tracking frame" type="range" min={0} max={last} step={1} value={frame} className="flex-1 min-w-0" onChange={e=>seek(Number(e.target.value))}/>
+      <span className="text-xs tabular-nums">{timecode(frame/fps,fps)}</span>
+    </fieldset>
+  </div>;
+}
+
+function Trace({o,item,fps,at,close,apply}:{o:OverlayItem;item:VaultItem;fps:number;at:number;close:()=>void;apply:(data:OverlayItem['roto'])=>void}){
+  const [t,setTime]=useState(clamp(at-o.start,0,o.end-o.start));
+  const [keys,setKeys]=useState(o.roto?.keys||[]);
+  const [invert,setInvert]=useState(o.roto?.invert||false);
+  const [feather,setFeather]=useState(o.roto?.feather||0);
+  const [smooth,setSmooth]=useState(o.roto?.smooth??0);
+  const [tracking,setTracking]=useState(false);
+  const [status,setStatus]=useState('');
+  const [before,setBefore]=useState<{keys:typeof keys;t:number}|null>(null);
+  const [draft,setDraft]=useState<Point[]>([]);
+  const video=useRef<HTMLVideoElement>(null),drag=useRef(-1);
+  const end=Math.max(0,o.end-o.start-1/fps);
+  const points=keys.length?pathAt({...o,roto:{keys,invert,feather}},t):draft;
+  const track=async()=>{
+    const start=(o.assetIn+t)%Math.max(.01,item.durationSec);
+    const boundary=keys.find(k=>k.t>t+.5/fps)?.t;
+    const frames=Math.min(600,Math.round((end-t)*fps),Math.ceil((item.durationSec-start)*fps)-1,
+      boundary===undefined?Infinity:Math.ceil((boundary-t)*fps-.45)-1);
+    if(frames<1){setStatus('Move to an earlier frame or continue from the next key.');return;}
+    setTracking(true);setStatus('Following subject…');
+    try{
+      const data=await apiFetch('/api/v1/vault/'+encodeURIComponent(item.id)+'/track',{
+        method:'POST',body:JSON.stringify({start,fps,frames,points})});
+      const added=data.keys.map((k:{frame:number;points:Point[]})=>({t:t+k.frame/fps,points:k.points}));
+      if(!added.length){setStatus('No motion match. Include more visible detail inside the outline.');return;}
+      const merged=[...keys.filter(k=>Math.abs(k.t-t)>.45/fps),{t,points},...added].sort((a,b)=>a.t-b.t);
+      if(merged.length>2000){setStatus('Mask is full. Split this overlay before tracking more frames.');return;}
+      setBefore({keys,t}); setKeys(merged); setTime(added[added.length-1].t);
+      const count=data.keys[data.keys.length-1].frame;
+      setStatus('Tracked '+count+' frames. '+(count<frames?'Lost subject. Adjust and continue.':'Review or keep tracking.'));
+    }catch(e:any){setStatus(e.message);}finally{setTracking(false);}
+  };
+  const seekVideo=()=>{if(video.current)video.current.currentTime=(o.assetIn+t)%Math.max(0.01,item.durationSec);};
+  useEffect(seekVideo,[t]);
+  const put=(p:Point[],hidden=false)=>setKeys(ks=>[...ks.filter(k=>Math.abs(k.t-t)>0.45/fps),{t,points:p,hidden}].sort((a,b)=>a.t-b.t));
+  const coords=(e:React.PointerEvent<SVGSVGElement>):Point=>{
+    const r=e.currentTarget.getBoundingClientRect();return [clamp((e.clientX-r.left)/r.width,0,1),clamp((e.clientY-r.top)/r.height,0,1)];
+  };
+  return <div role="dialog" aria-label="Rotoscope" className="fixed inset-0 z-[100] bg-zinc-950 flex flex-col gap-3 p-4 text-xs overflow-auto">
+    <div className="flex gap-2 justify-between items-center"><strong>Rotoscope · {timecode(t,fps)} · {keys.length} {keys.length===1?"key":"keys"}</strong><button onClick={close}>Cancel</button>
+      <button className="px-4 py-2 bg-violet-700 rounded" disabled={!keys.length||tracking} onClick={()=>apply({keys,invert,feather,smooth})}>Apply mask</button></div>
+    <p>{keys.length?'Move to a new frame and drag a point to keyframe the outline.':'Tap around the subject, then close the path. Drag points to adjust.'}</p>
+    <div className="flex-1 min-h-[150px] [container-type:size] flex items-center justify-center">
+      <div className="relative" style={{width:'min(100cqw,'+(100*item.width/item.height)+'cqh)',aspectRatio:item.width+'/'+item.height}}>
+        {item.kind==='video'?<video ref={video} muted playsInline onLoadedMetadata={seekVideo} className="w-full h-full" src={API_BASE+item.url}/>:<img className="w-full h-full" src={API_BASE+item.url}/>}
+        <svg className="absolute inset-0 w-full h-full touch-none" onPointerDown={e=>{
+          if(tracking)return;
+          const index=(e.target as SVGElement).getAttribute('data-index');
+          if(index!==null){drag.current=Number(index);e.currentTarget.setPointerCapture(e.pointerId);}
+          else if(!keys.length&&draft.length<128)setDraft([...draft,coords(e)]);
+        }} onPointerMove={e=>{if(drag.current<0)return;const next=points.slice();next[drag.current]=coords(e);if(keys.length)put(next);else setDraft(next);}}
+          onLostPointerCapture={()=>drag.current=-1} onPointerUp={()=>drag.current=-1}>
+          <svg width="100%" height="100%" viewBox="0 0 1 1" preserveAspectRatio="none" pointerEvents="none">
+            <polygon points={outline(points,smooth).map(p=>p.join(',')).join(' ')} stroke="#58fdd4" vectorEffect="non-scaling-stroke" strokeWidth="2" fill="#58fdd433"/>
+          </svg>
+          {points.map(([x,y],i)=><circle key={i} data-index={i} cx={x*100+'%'} cy={y*100+'%'} r={6} stroke="#111" fill="white"/>)}
+        </svg>
+      </div>
+    </div>
+    <p role="status" className="text-center text-teal-200">{status}</p>
+    <fieldset disabled={tracking} className="flex flex-col gap-3 min-w-0">
+    <div className="flex gap-3 items-center justify-center flex-wrap">
+      <label><input type="checkbox" checked={smooth>0} onChange={e=>setSmooth(e.target.checked?1:0)}/> Spline</label>
+      {smooth>0&&<label>Curve <input aria-label="Curve" type="range" min={0.05} max={1} step={0.05} value={smooth} onChange={e=>setSmooth(Number(e.target.value))}/></label>}
+      {keys.length>0&&points.length>0&&item.kind==='video'&&<button className="bg-teal-700 p-2 rounded" onClick={track}>Track forward</button>}
+      {before&&<button onClick={()=>{setKeys(before.keys);setTime(before.t);setBefore(null);setStatus('');}}>Undo track</button>}
+      {!keys.length?<><button onClick={()=>setDraft(draft.slice(0,-1))}>Undo point</button><button className="bg-violet-700 p-2 rounded" disabled={draft.length<3} onClick={()=>put(draft)}>Close path</button></>:
+        <>{points.length?<><button onClick={()=>put(points)}>Add key</button>
+        <button onClick={()=>put(points,true)}>Hide mask</button></>:
+        <button onClick={()=>put(keys.reduce((a,b)=>Math.abs(a.t-t)<Math.abs(b.t-t)?a:b).points)}>Restore mask</button>}<button onClick={()=>setKeys(keys.filter(k=>Math.abs(k.t-t)>0.45/fps))}>Delete key</button></>}
+      <label><input type="checkbox" checked={invert} onChange={e=>setInvert(e.target.checked)}/> Invert</label>
+      <label>Export feather <input type="range" min={0} max={0.05} step={0.001} value={feather} onChange={e=>setFeather(Number(e.target.value))}/></label>
+    </div>
+    <div className="flex gap-3"><button onClick={()=>setTime(Math.max(0,t-1/fps))}>−1f</button><input aria-label="Mask time" className="flex-1" type="range" min={0} max={end} step={1/fps} value={t} onChange={e=>setTime(Number(e.target.value))}/><button onClick={()=>setTime(Math.min(end,t+1/fps))}>+1f</button></div>
+    <div className="flex gap-2 overflow-x-auto">{keys.map(k=><button className="shrink-0 p-1" key={k.t} onClick={()=>setTime(k.t)}>{k.hidden?'Hidden · ':''}{timecode(k.t,fps)}</button>)}</div>
+    </fieldset>
+  </div>;
 }
 const kfAt = (o: OverlayItem, T: number) => lerpKeys(o.keyframes, T - o.start, ['x', 'y', 'scale', 'rotation', 'opacity']);
 
@@ -152,11 +433,11 @@ function splitBase(tl: Timeline, T: number): { tl: Timeline; at: number } {
   let b: BaseSegment;
   if (s.kind === 'freeze') {
     a = { ...s, freezeDur: loc.local };
-    b = { ...s, id: uid('seg'), freezeDur: d - loc.local, transitionIn: undefined };
+    b = { ...s, id: uid('seg'), freezeDur: d - loc.local, audioCut: undefined, transitionIn: undefined };
   } else {
-    const mid = s.srcIn + loc.local * s.speed;
-    a = { ...s, srcOut: mid };
-    b = { ...s, id: uid('seg'), srcIn: mid, transitionIn: undefined };
+    const mid = mediaTime(s,loc.local), rate=rateAt(s,loc.local);
+    a = { ...s, srcOut: mid,endSpeed:s.endSpeed?rate:undefined };
+    b = { ...s, speed:rate,id: uid('seg'), srcIn: mid, audioCut: undefined, transitionIn: undefined };
   }
   const base = [...tl.base];
   base.splice(loc.i, 1, a, b);
@@ -477,11 +758,51 @@ const Slider: React.FC<{
 // =============================================================================================
 // Page
 // =============================================================================================
+function Scope({canvas,time,color}:{canvas:React.RefObject<HTMLCanvasElement|null>;time:number;color:typeof neutral}){
+  const [mode,setMode]=useState('Off');
+  const ref=useRef<HTMLCanvasElement>(null);
+  const tick=Math.floor(time*8);
+  useEffect(()=>{
+    if(mode==='Off'||!canvas.current||!ref.current)return;
+    const sample=document.createElement('canvas'); sample.width=240; sample.height=132;
+    const src=sample.getContext('2d')!, plot=ref.current.getContext('2d')!;
+    src.filter=`url(#kfGrade) saturate(${color.saturation}) hue-rotate(${color.hue}deg)`;
+    src.drawImage(canvas.current,0,0,240,132);
+    const data=src.getImageData(0,0,240,132).data;
+    plot.clearRect(0,0,240,128); plot.fillStyle='#ffffff22';
+    for(let i=0;i<=4;i++){plot.fillRect(0,i*31.75,240,1);plot.fillRect(i*59.75,0,1,128);}
+    for(let k=0;k<data.length;k+=4){
+      const x=k/4%240,r=data[k],g=data[k+1],b=data[k+2],y=0.2126*r+0.7152*g+0.0722*b;
+      plot.fillStyle='#afffeb44';
+      if(mode==='Waveform') plot.fillRect(x,127-y/2,1,1);
+      if(mode==='Vectorscope') plot.fillRect(120+(b-y)*0.26,64-(r-y)*0.29,1,1);
+      if(mode==='RGB parade') [r,g,b].forEach((c,i)=>{plot.fillStyle=['#ff606033','#60ff6033','#609cff33'][i];plot.fillRect(i*80+x/3,127-c/2,1,1);});
+    }
+  },[mode,tick,color,canvas]);
+  return <div><select aria-label="Color scopes" className="w-full bg-zinc-800 p-1 rounded" value={mode} onChange={e=>setMode(e.target.value)}>
+    {['Off','Waveform','RGB parade','Vectorscope'].map(m=><option key={m} value={m}>Scopes · {m}</option>)}</select>
+    {mode!=='Off'&&<canvas ref={ref} height={128} width={240} className="bg-black w-full"/>}</div>;
+}
 export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   const navigate = useNavigate();
   const [meta, setMeta] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [tl, setTl] = useState<Timeline | null>(null);
+  const previewScale=Math.min(0.5,960/Math.max(tl?.width||1080,tl?.height||1920));
+  const PW=Math.round((tl?.width || 1080)*previewScale), PH=Math.round((tl?.height || 1920)*previewScale);
+  const [angleId,setAngleId]=useState('');
+  const [offset,setOffset]=useState(0);
+  const [delivery,setDelivery]=useState('hevc');
+  const [download,setDownload]=useState<{url:string;name:string;size:number}|null>(null);
+  useEffect(()=>()=>{if(download)URL.revokeObjectURL(download.url);},[download]);
+  const [raw,setRaw]=useState({red:1,green:1,blue:1,wb:'camera',ev:0,half:false,recovery:true});
+  const [parents,setParents]=useState<{timeline:Timeline;id:string;at:number;dirty:boolean}[]>([]);
+  const [tracing,setTracing]=useState(false);
+  const [autoTrack,setAutoTrack]=useState(false);
+  const [proxy,setProxy]=useState('');
+  const [encoding,setEncoding]=useState(false);
+  const [safe,setSafe]=useState(false);
+  const bridge=useRef<HTMLAudioElement>(null);
   const [past, setPast] = useState<Timeline[]>([]);
   const [future, setFuture] = useState<Timeline[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -494,6 +815,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   const [markOut, setMarkOut] = useState<number | null>(null);
   const [sliceN, setSliceN] = useState(3);
   const [vault, setVault] = useState<VaultItem[]>([]);
+  const [bin,setBin]=useState('');
   const [vaultCat, setVaultCat] = useState('All');
   const [vaultQ, setVaultQ] = useState('');
   const [vaultSel, setVaultSel] = useState<string | null>(null);
@@ -562,6 +884,9 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   const [addMenuFor, setAddMenuFor] = useState<string | null>(null);
   /** phones: the vault/captions drawer and the inspector open as bottom sheets */
   const [phonePanel, setPhonePanel] = useState<null | 'drawer' | 'inspect'>(null);
+  useEffect(() => {
+    if (addSheet) setPhonePanel(null);
+  }, [addSheet]);
   const [job, setJob] = useState<{ id: string; status: string; progress: number; error?: string; videoUrl?: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -637,6 +962,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
 
   // ---- history -------------------------------------------------------------------------------
   const commit = useCallback((next: Timeline) => {
+    if(tlRef.current?.stage==='Picture lock' && picture(next)!==picture(tlRef.current)) return setToast('Switch to Fine cut before changing the picture');
     setPast((p) => [...p.slice(-80), tlRef.current!]);
     setFuture([]);
     setTl(next);
@@ -644,6 +970,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   }, []);
   const liveBase = useRef<Timeline | null>(null);
   const live = (next: Timeline) => {
+    if(tlRef.current?.stage==='Picture lock' && picture(next)!==picture(tlRef.current)) return;
     if (!liveBase.current) liveBase.current = tlRef.current;
     setTl(next);
   };
@@ -721,6 +1048,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   }, [tl?.audio.length, vault.length]);
 
   // ---- drawing ---------------------------------------------------------------------------------
+  const repairCanvas=useRef<HTMLCanvasElement|null>(null);
   const drawBase = (ctx: CanvasRenderingContext2D, tlx: Timeline, time: number) => {
     const loc = locate(tlx, time);
     const s = loc.seg;
@@ -728,8 +1056,8 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, PW, PH);
     if (!el) return;
-    const w = el.videoWidth || el.naturalWidth || 0;
-    const h = el.videoHeight || el.naturalHeight || 0;
+    let w = el.videoWidth || el.naturalWidth || 0;
+    let h = el.videoHeight || el.naturalHeight || 0;
     if (!w || !h) return;
     const cam = cameraAt(tlx.camera, time);
     ctx.save();
@@ -741,33 +1069,77 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       ctx.setTransform(cam.z, 0, 0, cam.z, -sx * cam.z, -sy * cam.z);
     }
     const c = tlx.canvas;
+    let left=0,top=0;
+    if(c.trim){
+      const {edge,percent}=c.trim;
+      const horizontal=edge==='left'||edge==='right';
+      const cut=2*Math.ceil((horizontal?w:h)*percent/200);
+      if(horizontal)w-=cut;else h-=cut;
+      if(edge==='top')top=cut;
+      if(edge==='left')left=cut;
+    }
+    let picture=el;
+    if(c.repair&&el===sourceVideo.current){
+      const temp=repairCanvas.current??(repairCanvas.current=document.createElement('canvas'));
+      if(temp.width!==w||temp.height!==h){temp.width=w;temp.height=h;}
+      const brush=temp.getContext('2d')!;
+      brush.drawImage(el,0,0,w,h);
+      const {x,y,width,height}=c.repair;
+      const l=Math.floor(x*w),t=Math.floor(y*h),bw=Math.ceil(width*w),bh=Math.ceil(height*h);
+      brush.save();
+      brush.beginPath();brush.rect(l,t,bw,bh);brush.clip();
+      brush.translate(0,2*(y<.5?t+bh:t));brush.scale(1,-1);
+      brush.filter='blur('+Math.max(1,6*w/1280)+'px)';
+      brush.drawImage(el,l,t<h/2?t+bh:t-bh,bw,bh,l,t<h/2?t+bh:t-bh,bw,bh);
+      brush.restore();picture=temp;
+    }
     const cover = Math.max(PW / w, PH / h);
     if (c.mode === 'fill') {
       const dw = w * cover;
       const dh = h * cover;
-      ctx.drawImage(el, (PW - dw) * c.fillX, (PH - dh) / 2, dw, dh);
+      ctx.drawImage(picture, left,top,w,h, (PW - dw) * c.fillX, (PH - dh) / 2, dw, dh);
     } else {
       ctx.filter = `blur(${(c.blur / 2) * (PW / 1080) * 2}px) brightness(${c.dim})`;
       const dw = w * cover;
       const dh = h * cover;
-      ctx.drawImage(el, (PW - dw) / 2, (PH - dh) / 2, dw, dh);
+      ctx.drawImage(picture, left,top,w,h, (PW - dw) / 2, (PH - dh) / 2, dw, dh);
       ctx.filter = 'none';
       const fit = Math.min((PW * c.fgScale) / w, PH / h);
       const fw = w * fit;
       const fh = h * fit;
-      ctx.drawImage(el, (PW - fw) / 2, PH * c.fgY - fh / 2, fw, fh);
+      ctx.drawImage(picture, left,top,w,h, (PW - fw) / 2, PH * c.fgY - fh / 2, fw, fh);
     }
     ctx.restore();
   };
 
+  const lastShot=useRef<{index:number;image:HTMLCanvasElement}|null>(null);
   const fxCanvas = useRef<HTMLCanvasElement | null>(null);
   /** Flash / zoom / whip / glitch around V1 cuts (same timing as the export). */
   const drawTransition = (ctx: CanvasRenderingContext2D, tlx: Timeline, time: number) => {
+    const shot=locate(tlx,time);
+    const incoming=shot.seg.transitionIn;
+    if((incoming==='dissolve'||incoming==='wipe')&&shot.i>0){
+      const image=lastShot.current?.index===shot.i-1?lastShot.current.image:null;
+      const fraction=shot.local/Math.min(0.35,segDur(shot.seg));
+      if(image&&fraction<1){
+        ctx.save();
+        if(incoming==='wipe'){ctx.beginPath();ctx.rect(PW*fraction,0,PW,PH);ctx.clip();}
+        else ctx.globalAlpha=1-fraction;
+        ctx.drawImage(image,0,0);ctx.restore();
+      }
+    }
+    const nextTransition=tlx.base[shot.i+1]?.transitionIn;
+    if(nextTransition==='wipe'||nextTransition==='dissolve'){
+      const image=lastShot.current?.index===shot.i?lastShot.current.image:document.createElement('canvas');
+      if(image.width!==PW||image.height!==PH){image.width=PW;image.height=PH;}
+      image.getContext('2d')!.drawImage(ctx.canvas,0,0);
+      lastShot.current={index:shot.i,image};
+    }
     const [pre, post] = TRANSITION_SPAN;
     let at = 0;
     for (let i = 0; i < tlx.base.length; i++) {
       const seg = tlx.base[i];
-      if (i > 0 && seg.transitionIn && seg.transitionIn !== 'none' && time >= at - pre && time < at + post) {
+      if (i > 0 && seg.transitionIn && !['none','wipe','dissolve'].includes(seg.transitionIn) && time >= at - pre && time < at + post) {
         const peak = Math.max(0, 1 - Math.abs(time - at) / ((pre + post) / 1.6));
         if (seg.transitionIn === 'flash') {
           ctx.fillStyle = `rgba(255,255,255,${0.85 * peak})`;
@@ -838,6 +1210,20 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       ctx.globalCompositeOperation = o.blend === 'normal' ? 'source-over' : o.blend;
       ctx.translate(k.x * PW, k.y * PH);
       ctx.rotate((k.rotation * Math.PI) / 180);
+      if(o.mask){
+        ctx.beginPath();
+        if(o.mask==='ellipse') ctx.ellipse(0,0,bw/2,bh/2,0,0,2*Math.PI);
+        else ctx.rect(-bw*0.4,-bh*0.4,bw*0.8,bh*0.8);
+        ctx.clip();
+      }
+      if(o.roto){
+        ctx.beginPath();
+        const vertices=pathAt(o,time-o.start);
+        if(!vertices.length){ctx.restore();continue;}
+        if(o.roto.invert)ctx.rect(-bw/2,-bh/2,bw,bh);
+        outline(vertices,o.roto.smooth??0).forEach(([x,y],i)=>i?ctx.lineTo((x-0.5)*bw,(y-0.5)*bh):ctx.moveTo((x-0.5)*bw,(y-0.5)*bh));
+        ctx.closePath();ctx.clip('evenodd');
+      }
       ctx.drawImage(src, -bw / 2, -bh / 2, bw, bh);
       ctx.restore();
     }
@@ -853,11 +1239,25 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
     drawTransition(ctx, tlx, time);
     drawOverlays(ctx, tlx, time);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [elFor, vaultById]);
+  }, [elFor, vaultById, PW, PH]);
   redrawRef.current = () => {
     if (!playing) draw();
   };
 
+  // A1 cuts are offsets in timeline seconds from their corresponding V1 cuts.
+  const bounds = (s:BaseSegment) => s.kind==='source'
+    ? [srcOffsetRef.current,srcOffsetRef.current+(meta?.source?.durationSec || 0)]
+    : [0,vaultById.get(s.assetId || '')?.durationSec || 0];
+  const cutLimits = (t:Timeline,i:number) => {
+    const p=t.base[i-1], s=t.base[i];
+    if(!p || !s || p.endSpeed || s.endSpeed || s.kind==='freeze' || p.kind==='freeze') return [0,0];
+    return [-Math.min(5,segDur(p)*0.49,Math.max(0,s.srcIn-bounds(s)[0])/s.speed),
+      Math.min(5,segDur(s)*0.49,Math.max(0,bounds(p)[1]-p.srcOut)/p.speed)];
+  };
+  const audioEdge = (t:Timeline,i:number)=> {
+    const [lo,hi]=cutLimits(t,i);
+    return clamp(t.base[i]?.audioCut || 0,lo,hi);
+  };
   // ---- media sync ------------------------------------------------------------------------------
   const syncMedia = useCallback(
     (time: number, isPlaying: boolean) => {
@@ -870,6 +1270,19 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       const sv = sourceVideo.current;
       const sfxActive = tlx.audio.some((a) => time >= a.start && time < a.end);
       const baseVol = clamp(dbToGain(tlx.baseAudio.gainDb) * (tlx.baseAudio.duck && sfxActive ? dbToGain(tlx.baseAudio.duckDb) : 1), 0, 1);
+      const shift=audioEdge(tlx,loc.i), next=audioEdge(tlx,loc.i+1);
+      const usePrev=loc.local<shift, useNext=loc.local>=segDur(seg)+next && next<0;
+      const other=usePrev?tlx.base[loc.i-1]:useNext?tlx.base[loc.i+1]:null;
+      const aux=bridge.current;
+      if(aux && other && !other.muted && isPlaying){
+        const url=other.kind==='source'?sv?.src:API_BASE+(vaultById.get(other.assetId||'')?.url||'');
+        const target=(usePrev ? other.srcOut+loc.local*other.speed : other.srcIn+(loc.local-segDur(seg))*other.speed)
+          -(other.kind==='source'?srcOffsetRef.current:0);
+        if(url && aux.getAttribute('src')!==url) aux.src=url;
+        if(aux.paused || Math.abs(aux.currentTime-target)>0.09) aux.currentTime=Math.max(0,target);
+        aux.volume=baseVol; aux.playbackRate=other.speed; aux.preservesPitch=other.preservePitch;
+        if(aux.paused) aux.play().catch(()=>{});
+      }else aux?.pause();
       const syncVideo = (v: HTMLVideoElement, target: number, rate: number, run: boolean, pitch: boolean, vol: number) => {
         if (Math.abs(v.currentTime - target) > (run ? 0.3 : 0.02)) v.currentTime = target;
         v.playbackRate = rate;
@@ -879,7 +1292,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         if (!run && !v.paused) v.pause();
       };
       if (sv) {
-        if (usesSource) syncVideo(sv, mt - srcOffsetRef.current, seg.kind === 'freeze' ? 1 : seg.speed, isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted ? 0 : baseVol);
+        if (usesSource) syncVideo(sv, mt - srcOffsetRef.current, seg.kind === 'freeze' ? 1 : rateAt(seg,loc.local), isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted || other ? 0 : baseVol);
         else if (!sv.paused) sv.pause();
       }
       const wanted = new Set<string>();
@@ -888,7 +1301,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         if (el instanceof HTMLVideoElement) {
           wanted.add(seg.assetId);
           el.muted = false;
-          syncVideo(el, mt, seg.kind === 'freeze' ? 1 : seg.speed, isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted ? 0 : baseVol);
+          syncVideo(el, mt, seg.kind === 'freeze' ? 1 : rateAt(seg,loc.local), isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted || other ? 0 : baseVol);
         }
       }
       for (const o of tlx.overlays) {
@@ -904,7 +1317,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         if (el instanceof HTMLVideoElement && !wanted.has(id) && !el.paused) el.pause();
       });
     },
-    [elFor, vaultById]
+    [elFor, vaultById, meta]
   );
 
   const stopSfx = () => {
@@ -932,6 +1345,12 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       src.connect(g).connect(ctx.destination);
       const delay = Math.max(0, a.start - from);
       const offset = a.assetIn + Math.max(0, from - a.start);
+      if(a.levels?.length){
+        const gain=g.gain.value, at=Math.max(0,from-a.start), keys=[...a.levels].sort((x,y)=>x.t-y.t);
+        const start=ctx.currentTime+delay;
+        g.gain.setValueAtTime(gain*dbToGain(lerpKeys(keys,at,['v']).v),start);
+        for(const key of keys)if(key.t>at)g.gain.exponentialRampToValueAtTime(gain*dbToGain(key.v),start+key.t-at);
+      }
       src.start(ctx.currentTime + delay, offset, Math.max(0.01, a.end - Math.max(a.start, from)));
       playingNodes.current.push({ src, end: a.end });
     }
@@ -967,7 +1386,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       syncMedia(clock.current.T, false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing]);
+  }, [playing,draw,syncMedia,proxy]);
 
   // redraw when paused & something changes
   useEffect(() => {
@@ -977,7 +1396,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
     draw();
     const id = setTimeout(draw, 120); // after seeks settle
     return () => clearTimeout(id);
-  }, [tl, T, playing, draw, syncMedia, total]);
+  }, [tl, T, playing, draw, syncMedia, total, proxy]);
 
   useEffect(() => {
     const sv = sourceVideo.current;
@@ -1057,11 +1476,12 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
     return next;
   };
 
-  const memeIt = async () => {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const memeIt = async (settings: MemeSettings) => {
     if (!tl) return;
     setBusy('Building the auto-edit…');
     try {
-      const r = await apiFetch(`/api/v1/clips/${clipId}/meme-it`, { method: 'POST' });
+      const r = await apiFetch(`/api/v1/clips/${clipId}/meme-it`, { method: 'POST', body: JSON.stringify(settings) });
       const vv = await apiFetch('/api/v1/vault');
       setVault(vv.items);
       commit(r.timeline);
@@ -1269,7 +1689,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   };
 
   /** Length used when a video/image goes into the main video (clips can be longer than memes). */
-  const fullDur = (v: VaultItem) => (v.kind === 'image' ? 2.5 : clamp(v.durationSec, 0.3, 120));
+  const fullDur = (v: VaultItem) => (v.kind === 'image' ? 2.5 : Math.max(0.05,v.durationSec));
 
   /**
    * Puts a vault item on the timeline:
@@ -1318,6 +1738,27 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       setSel({ type: 'base', id: seg.id });
       flashCut(at);
       notifyUndo(`Inserted "${v.name}" (${d.toFixed(1)} s) — the rest moved later`);
+      return true;
+    }
+    if(mode==='overwrite' || mode==='broll'){
+      const len=Math.min(fullDur(v),totalDur(cur)-at);
+      if(len<0.1){ setToast('Move the playhead earlier'); return false; }
+      if(mode==='broll'){
+        const next=stampAsset(cur,{...v,hasAudio:false},at,len,{x:0.5,y:0.5});
+        next.overlays[next.overlays.length-1].fullFrame=true;
+        commit(next);
+      }else{
+        const left=splitBase(cur,at);
+        const right=splitBase(left.tl,at+len);
+        const seg:BaseSegment={id:uid('seg'),kind:'asset',assetId:v.id,srcIn:0,srcOut:len,speed:1,preservePitch:true};
+        const base=[...right.tl.base];
+        if(Math.abs(baseStart(right.tl,right.at)-baseStart(right.tl,left.at)-len)>0.0001) {
+          setToast('Move the overwrite at least one frame away from a cut');return false;
+        }
+        base.splice(left.at,right.at-left.at,seg);
+        commit({...cur,base});
+        setSel({type:'base',id:seg.id});
+      }
       return true;
     }
     // on top
@@ -1629,7 +2070,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !tl || addSheet) return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !tl || addSheet || autoTrack || tracing) return;
       const k = e.key.toLowerCase();
       if (e.code === 'Space') {
         e.preventDefault();
@@ -1639,6 +2080,8 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         e.shiftKey ? redo() : undo();
       } else if (e.metaKey || e.ctrlKey) {
         return;
+      } else if (k==='arrowright'||k==='arrowleft'){
+        e.preventDefault(); setPlaying(false); seek((Math.round(clock.current.T*tl.fps)+(k==='arrowleft'?-1:1))/tl.fps);
       } else if (k === 's') {
         e.preventDefault();
         insertCutaway();
@@ -1688,9 +2131,10 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
 
   // ---- save / export --------------------------------------------------------------------------
   const save = async () => {
+    if(parents.length){setToast('Apply the nested edit and return to the parent first');return false;}
     if (!tl) return false;
     try {
-      await apiFetch(`/api/v1/clips/${clipId}/timeline`, { method: 'PUT', body: JSON.stringify({ timeline: tl }) });
+      await apiFetch(`/api/v1/clips/${clipId}/timeline`, { method: 'PUT', body: JSON.stringify({ timeline: {...tl,base:tl.base.map((s,i)=>({...s,audioCut:audioEdge(tl,i)}))} }) });
       setDirty(false);
       setToast('Saved');
       return true;
@@ -1875,6 +2319,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
 
   const filteredVault = vault.filter(
     (v) =>
+      (!bin || v.bin===bin) &&
       (vaultCat === 'All' || v.category === vaultCat || (vaultCat === 'Favorites' && v.favorite)) &&
       (!vaultQ || `${v.name} ${v.tags.join(' ')}`.toLowerCase().includes(vaultQ.toLowerCase()))
   );
@@ -2072,7 +2517,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
           snapped = hit.t;
         }
       }
-      const dt = dx * (s0.kind === 'freeze' ? 1 : s0.speed);
+      const dt = dx * (s0.kind === 'freeze' ? 1 : (s0.speed+(s0.endSpeed??s0.speed))/2);
       let seg: BaseSegment;
       if (s0.kind === 'freeze') seg = { ...s0, freezeDur: clamp((s0.freezeDur || 1) + (side === 'r' ? dt : -dt), 0.1, 30) };
       else if (side === 'l') seg = { ...s0, srcIn: clamp(s0.srcIn + dt, 0, s0.srcOut - 0.1) };
@@ -2136,11 +2581,182 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
   const width = Math.max(600, total * pxPerSec + 120);
   const segStarts: number[] = [];
   tl.base.reduce((acc, s) => (segStarts.push(acc), acc + segDur(s)), 0);
+  const color=tl.color || neutral;
+  const mix=tl.mix || {volume:0,bass:0,treble:0,denoise:false,compressor:false,lufs:0};
+  const output:NonNullable<Timeline["output"]>=tl.output || {fadeIn:0,fadeOut:0,mbps:12,rate:'auto' as const,blend:false};
+  const fade=Math.min(1, output.fadeIn?T/output.fadeIn:1,output.fadeOut?Math.max(0,total-T)/output.fadeOut:1);
+  const intercept=(1-color.contrast)/2, gain=2**color.exposure*color.contrast;
+  const channels=<><feFuncR type="linear" slope={gain*(1+color.warmth*0.25)} intercept={intercept}/>
+    <feFuncG type="linear" slope={gain} intercept={intercept}/><feFuncB type="linear" slope={gain*(1-color.warmth*0.25)} intercept={intercept}/></>;
+  const idx=selBase?tl.base.indexOf(selBase):-1;
+  const [early,late]=cutLimits(tl,idx);
+  const shift=audioEdge(tl,idx);
+  const adjust=(kind:'Roll'|'Slip'|'Slide',dir:number)=>{
+    const base=tl.base.map(s=>({...s})), dt=dir/tl.fps;
+    const p=base[idx-1], s=base[idx], n=base[idx+1];
+    const affected=kind==='Slip'?[s]:kind==='Roll'?[p,s]:[p,n];
+    if(affected.some(v=>!v||v.kind==='freeze'||v.endSpeed)) return setToast('Select adjacent video clips with spare footage');
+    if(kind==='Slip'){s.srcIn+=dt*s.speed; s.srcOut+=dt*s.speed;}
+    else {p.srcOut+=dt*p.speed; const right=kind==='Roll'?s:n; right.srcIn+=dt*right.speed;}
+    if(affected.some(v=>v.srcIn<bounds(v)[0]-0.0001 || v.srcOut>bounds(v)[1]+0.0001 || (v.srcOut-v.srcIn)/v.speed<0.05))
+      return setToast('No more source frames in this direction');
+    commit({...tl,base});
+  };
+  const switchAngle=(id:string,delta=0)=>{
+    const start=Math.round(clock.current.T*tl.fps)/tl.fps;
+    const v=vaultById.get(id), assetIn=start+delta;
+    if(id&&(!v || assetIn<0 || assetIn>=v.durationSec))return setToast('Angle has no frame here. Check sync offset.');
+    const overlays=tl.overlays.filter(o=>!o.angle||o.start<start).map(o=>o.angle?{...o,end:Math.min(o.end,start)}:o);
+    if(v && start<total) overlays.push({id:uid('cam'),track:2,angle:true,assetId:id,assetIn,start,
+      end:Math.min(total,v.durationSec-delta),fullFrame:true,blend:'normal',keyframes:[{t:0,x:0.5,y:0.5,opacity:1,scale:1,rotation:0}]});
+    commit({...tl,overlays});
+  };
+  const ramp=(seg:BaseSegment,to:number)=>{
+    const next={...seg,endSpeed:to===seg.speed?undefined:to,preservePitch:true};
+    const delta=segDur(next)-segDur(seg);
+    commit(rippleAfter({...tl,base:tl.base.map(s=>s.id===seg.id?next:s)},segStarts[idx]+segDur(seg),delta));
+  };
+  const loadSequence=(doc:Timeline,at:number,changed:boolean)=>{
+    setJob(null);
+    setPlaying(false);setPast([]);setFuture([]);setSel(null);setPhonePanel(null);
+    clock.current.T=at;setT(at);setTl(doc);setDirty(changed);
+  };
+  const openNested=async(id:string)=>{
+    try{
+      const {timeline}=await apiFetch('/api/v1/clips/'+clipId+'/compound/'+id);
+      setParents([...parents,{timeline:tl,id,at:T,dirty}]);loadSequence(timeline,0,false);
+    }catch(e:any){setToast(e.message);}
+  };
+  const renderNested=async(apply:boolean)=>{
+    const parent=parents[parents.length-1];
+    if(apply&&parent?.timeline.stage==='Picture lock')return setToast('Unlock the parent sequence first');
+    if(!apply&&tl.stage==='Picture lock')return setToast('Switch to Fine cut first');
+    setPlaying(false);setBusy('Rendering nested sequence…');
+    try{
+      const {item}=await apiFetch('/api/v1/clips/'+clipId+'/delivery/compound',{method:'POST',body:JSON.stringify({timeline:tl})});
+      setVault(list=>[item,...list]);
+      if(apply&&parent){
+        const parentDoc=parent.timeline;
+        const original=vaultById.get(parent.id)?.durationSec||0;
+        const base=parentDoc.base.map(s=>s.assetId!==parent.id?s:{...s,assetId:item.id,
+          srcIn:Math.min(s.srcIn,Math.max(0,item.durationSec-0.05)),
+          srcOut:Math.abs(s.srcOut-original)<0.1?item.durationSec:Math.min(s.srcOut,item.durationSec)});
+        const replace=<X extends {assetId:string},>(x:X)=>x.assetId===parent.id?{...x,assetId:item.id}:x;
+        const doc={...parentDoc,base,overlays:parentDoc.overlays.map(replace),audio:parentDoc.audio.map(replace)};
+        setParents(parents.slice(0,-1));loadSequence(doc,Math.min(parent.at,totalDur(doc)),true);setPast([parentDoc]);
+      }else{
+        const segment:BaseSegment={id:uid('seq'),kind:'asset',assetId:item.id,srcIn:0,srcOut:item.durationSec,speed:1,preservePitch:true};
+        commit({version:1,width:tl.width,height:tl.height,fps:tl.fps,base:[segment],audio:[],camera:[],overlays:[],captions:[],
+          baseAudio:{gainDb:0,duck:false,duckDb:-10},canvas:{...tl.canvas,mode:'fill',fillX:0.5}});
+        setSel({type:'base',id:segment.id});
+      }
+      setToast('Nested sequence updated. Save the parent to keep this change.');
+    }catch(e:any){setToast(e.message);}finally{setBusy(null);}
+  };
+  const develop=async(files:File[])=>{
+    if(!files.length)return;
+    files.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
+    try{
+      setBusy('Staging RAW frames…');
+      const {id}=await apiFetch('/api/v1/vault/raw/start',{method:'POST'});
+      for(let i=0;i<files.length;i++){
+        setBusy('Uploading RAW '+(i+1)+' / '+files.length);
+        await apiFetch('/api/v1/vault/raw/'+id+'/frame/'+i,{method:'POST',body:files[i],headers:{'Content-Type':'application/octet-stream'}});
+      }
+      setBusy('Developing RAW to ProRes and H.264…');
+      const {item}=await apiFetch('/api/v1/vault/raw/'+id+'/develop',{method:'POST',body:JSON.stringify({...raw,name:files[0].name.slice(0,72)+' · RAW',fps:tl.fps})});
+      setVault(list=>[item,...list]); setVaultCat('Clips');setBin('');setVaultQ('');setVaultSel(item.id);setToast('Developed frames in Clips');
+    }catch(e:any){setToast(e.message);}finally{setBusy(null);}
+  };
+  const originalShots=(doc:Timeline)=>doc.base.map(s=>s.repairOffset===undefined?s:{
+    ...s,kind:s.kind==='freeze'?'freeze' as const:'source' as const,freezeOf:s.kind==='freeze'?'source' as const:undefined,
+    assetId:undefined,srcIn:s.srcIn+s.repairOffset,srcOut:s.srcOut+s.repairOffset,repairOffset:undefined
+  });
+  const aiRepair=async()=>{
+    if(!tl||busy)return;
+    const original=originalShots(tl);
+    const fromSource=(s:BaseSegment)=>s.kind==='source'||(s.kind==='freeze'&&s.freezeOf!=='asset');
+    const shots=original.filter(fromSource);
+    if(!shots.length)return setToast('Select a timeline with original source footage.');
+    const start=Math.min(...shots.map(s=>s.srcIn));
+    const end=Math.max(...shots.map(s=>Math.max(s.srcOut,s.srcIn+.1)));
+    setPlaying(false);setBusy('Finding the banner…');
+    try{
+      let job=await apiFetch('/api/v1/clips/'+clipId+'/ai-repair',{method:'POST',body:JSON.stringify({start,end})});
+      const since=Date.now();
+      while(job.status==='running'){
+        setBusy('AI repair · '+Math.floor((Date.now()-since)/1000)+'s · processing on Mac');
+        await new Promise(resolve=>setTimeout(resolve,2500));
+        job=await apiFetch('/api/v1/ai-repair/'+job.id);
+      }
+      if(!job.item)throw Error(job.error||'Repair unavailable');
+      const item=job.item as VaultItem;
+      setVault(items=>[item,...items.filter(v=>v.id!==item.id)]);
+      if(tlRef.current!==tl)return setToast('Timeline changed. AI copy saved in Clips. Run again to apply.');
+      const base=original.map(s=>!fromSource(s)?s:{...s,kind:s.kind==='freeze'?'freeze' as const:'asset' as const,
+        freezeOf:s.kind==='freeze'?'asset' as const:undefined,assetId:item.id,repairOffset:start,
+        srcIn:s.srcIn-start,srcOut:s.srcOut-start});
+      commit({...tl,base,canvas:{...tl.canvas,trim:undefined,repair:undefined}});
+      setPhonePanel(null);setToast('AI repair ready. Review and save.');
+    }catch(e:any){setToast(e.message);}finally{setBusy(null);}
+  };
+  const deliver=async()=>{
+    if(!(await save())) return;
+    setDownload(null);
+    setBusy('Rendering '+delivery+'…');
+    try {
+      const res=await fetch(API_BASE+'/api/v1/clips/'+clipId+'/delivery/'+delivery,{method:'POST',headers:{
+        Authorization:'Bearer '+localStorage.getItem('kf_token'),'x-workspace-id':localStorage.getItem('kf_ws_id')||''}});
+      if(!res.ok) throw Error((await res.json()).errMsg||'Export failed');
+      const a=document.createElement('a');
+      const ext=({exchange:'zip',aaf:'aaf',hevc:'mp4',mkv:'mkv',prores:'mov',dnxhr:'mov',a1:'wav',fx:'wav'} as Record<string,string>)[delivery];
+      const blob=await res.blob();
+      a.href=URL.createObjectURL(blob);
+      a.download=clipId+'-'+delivery+'.'+ext;
+      setDownload({url:a.href,name:a.download,size:blob.size});
+      a.click();
+    } catch(e:any){setToast(e.message);}finally{setBusy(null);}
+  };
+  const downloadEdit=(edl:boolean,xml=false)=>{
+    const escape=(s:string)=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const rate='<rate><timebase>'+tl.fps+'</timebase><ntsc>FALSE</ntsc></rate>';
+    const fr=(s:number)=>Math.round(s*tl.fps);
+    const parts=tl.base.map((s,i)=>{
+      const name=escape(vaultById.get(s.assetId||'')?.name||meta.clip.title);
+      return `<clipitem id="clipitem-${i}"><name>${name}</name>${rate}<start>${fr(segStarts[i])}</start><end>${fr(segStarts[i]+segDur(s))}</end><in>${fr(s.srcIn)}</in><out>${fr(s.srcOut)}</out><file id="file-${i}"><name>${name}</name>${rate}</file></clipitem>`;
+    });
+    const sequence=`<?xml version="1.0" encoding="UTF-8"?><xmeml version="5"><sequence><name>KlipForge</name><duration>${fr(total)}</duration>${rate}<media><video><format><samplecharacteristics>${rate}<width>${tl.width}</width><height>${tl.height}</height></samplecharacteristics></format><track>${parts.join('')}</track></video></media></sequence></xmeml>`;
+    const rows=tl.base.map((s,i)=>{
+      const tc=(n:number)=>timecode(n,tl.fps);
+      const reel=s.kind==='asset'?'AX'+String(i+1).padStart(5,'0'):'SOURCE';
+      return String(i+1).padStart(3,'0')+'  '+reel.padEnd(8)+' V     C        '+[s.srcIn,s.srcOut,segStarts[i],segStarts[i]+segDur(s)].map(tc).join(' ')+
+        '\n* FROM CLIP NAME: '+(vaultById.get(s.assetId||'')?.name||meta.clip.title);
+    });
+    const text=xml?sequence:edl?'TITLE: KLIPFORGE\nFCM: NON-DROP FRAME\n\n'+rows.join('\n\n'):JSON.stringify(tl,null,2);
+    const anchor=document.createElement('a'); anchor.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+    anchor.download=clipId+(xml?'.xml':edl?'.edl':'.json'); anchor.click(); setTimeout(()=>URL.revokeObjectURL(anchor.href),1000);
+  };
 
   return (
     <div className="h-dvh w-full bg-zinc-950 text-white flex flex-col overflow-hidden select-none">
-      <video ref={sourceVideo} src={meta.source?.url ? `${API_BASE}${meta.source.url}` : undefined} crossOrigin="anonymous" preload="auto" playsInline className="hidden" />
+      {autoTrack&&selOverlay&&vaultById.has(selOverlay.assetId)&&<TapTracker
+        o={selOverlay} item={vaultById.get(selOverlay.assetId)!} fps={tl.fps} at={T}
+        close={()=>setAutoTrack(false)} apply={roto=>{
+          patchOverlay(selOverlay.id,{roto,mask:undefined});
+          setAutoTrack(false); setPhonePanel(null); setToast('Tracking applied. Save to keep the mask.');
+        }}/>}
+      {tracing&&selOverlay&&vaultById.has(selOverlay.assetId)&&<Trace o={selOverlay} item={vaultById.get(selOverlay.assetId)!} fps={tl.fps} at={T} close={()=>setTracing(false)} apply={roto=>{patchOverlay(selOverlay.id,{roto,mask:undefined});setTracing(false);}}/>}
+      <audio ref={bridge} className="hidden" />
+      <video ref={sourceVideo} src={meta.source?.url ? `${API_BASE}${proxy || meta.source.url}` : undefined} onError={()=>{if(proxy){setProxy('');setToast('Using original because the proxy could not load');}}} crossOrigin="anonymous" preload="auto" playsInline className="hidden" />
 
+      {!!parents.length&&<div className="flex justify-between p-2 text-xs bg-violet-950 items-center">
+        <strong>Nested · {parents.length}</strong>
+        <button className="px-2 py-1 bg-zinc-800 rounded" onClick={()=>{
+          if(dirty&&!confirm('Discard uncommitted nested changes?'))return;
+          const last=parents[parents.length-1];setParents(parents.slice(0,-1));loadSequence(last.timeline,last.at,last.dirty);
+        }}>Cancel</button>
+        <button className="px-2 py-1 bg-violet-600 rounded" onClick={()=>renderNested(true)}>Apply to parent</button>
+      </div>}
       {/* Top bar */}
       <header className="h-12 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -2148,17 +2764,17 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
             <ArrowLeft className="w-4 h-4" />
           </button>
           <div className="min-w-0">
-            <p className="text-sm font-bold truncate">{meta.clip.title}</p>
-            <p className="text-[10px] text-zinc-500">1080×1920 · {tl.fps} fps · {fmt(total)}{dirty ? ' · unsaved' : ''}</p>
+            <TitleEdit kind="video" id={clipId} value={meta.clip.title} onSaved={title=>setMeta((m:any)=>({...m,clip:{...m.clip,title}}))}/>
+            <p className="text-[10px] text-zinc-500">{tl.width}×{tl.height} · {tl.fps} fps · {fmt(total)}{dirty ? ' · unsaved' : ''}</p>
           </div>
         </div>
         <div className="flex items-center gap-1.5">
           <button onClick={undo} disabled={!past.length} className="p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
           <button onClick={redo} disabled={!future.length} className="p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
-          <button onClick={save} disabled={!dirty} className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs font-semibold disabled:opacity-40">Save</button>
+          <button onClick={save} disabled={!dirty||!!parents.length} className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs font-semibold disabled:opacity-40">Save</button>
           <button
             onClick={exportClip}
-            disabled={!!job && ['queued', 'rendering'].includes(job.status)}
+            disabled={!!parents.length||!!job && ['queued', 'rendering'].includes(job.status)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 disabled:opacity-70"
           >
             {job && ['queued', 'rendering'].includes(job.status) ? (
@@ -2177,7 +2793,8 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
       {/* Toolbar: the everyday tools; the rest live in Speed ▾ and More ⋯ */}
       <div className="h-11 bg-zinc-900/70 border-b border-zinc-800 px-2 sm:px-3 flex items-center gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
-          <button onClick={memeIt} title="One-click auto-edit: punch zoom, freeze + boom + sticker, instant replay, crowd roar" className="flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-amber-500 to-pink-600">
+          {pickerOpen && <MemePicker close={() => setPickerOpen(false)} apply={memeIt} />}
+          <button onClick={() => setPickerOpen(true)} title="Choose a meme format" className="flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-amber-500 to-pink-600">
             ✨ Meme it
           </button>
           <span className="w-px h-5 bg-zinc-800 mx-0.5 shrink-0" />
@@ -2302,7 +2919,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
           <div className="flex gap-1 p-2 border-b border-zinc-800">
             {(['vault', 'captions'] as const).map((d) => (
               <button key={d} onClick={() => setDrawer(d)} className={`flex-1 py-1.5 rounded-lg text-xs font-semibold capitalize ${drawer === d ? 'bg-zinc-800' : 'text-zinc-400'}`}>
-                {d === 'vault' ? 'Meme vault' : 'Captions'}
+                {d === 'vault' ? 'Media vault' : 'Captions'}
               </button>
             ))}
           </div>
@@ -2310,13 +2927,22 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
             <>
               <div className="p-2 space-y-2 border-b border-zinc-800">
                 <div className="flex gap-1.5">
-                  <input value={vaultQ} onChange={(e) => setVaultQ(e.target.value)} placeholder="Search memes & SFX…" className="flex-1 min-w-0 bg-zinc-800 rounded-lg px-2.5 py-1.5 text-xs outline-none select-text" />
+                  <input value={vaultQ} onChange={(e) => setVaultQ(e.target.value)} placeholder="Search media…" className="flex-1 min-w-0 bg-zinc-800 rounded-lg px-2.5 py-1.5 text-xs outline-none select-text" />
                   <label className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 cursor-pointer" title="Upload video, GIF, PNG or audio">
                     <Upload className="w-4 h-4" />
                     <input type="file" multiple accept={UPLOAD_ACCEPT} className="hidden" onChange={(e) => { onUpload(e.target.files); e.target.value = ''; }} />
                   </label>
                 </div>
                 <div className="flex flex-wrap gap-1">
+                  <select aria-label="Bin" className="text-xs rounded bg-zinc-800 p-1" value={bin} onChange={e=>setBin(e.target.value)}><option value="">All bins</option>
+                    {Array.from(new Set(vault.map(v=>v.bin).filter(Boolean))).map(b=><option key={b}>{b}</option>)}</select>
+                  <button className="text-xs rounded bg-zinc-800 px-2" onClick={()=>{
+                    const clips=filteredVault.filter(v=>v.kind==='video').reverse();
+                    const base=clips.map(v=>({id:uid('seg'),kind:'asset' as const,assetId:v.id,srcIn:0,srcOut:v.durationSec,speed:1,preservePitch:true}));
+                    if(!base.length||base.length+tl.base.length>80)
+                      return setToast('Choose videos that fit the remaining 80-shot capacity');
+                    commit({...tl,base:[...tl.base,...base]});
+                  }}>Append stringout</button>
                   {['All', 'Favorites', 'Clips', 'Reactions', 'Green Screens', 'Rage', 'Sound Effects', 'Anime/Gaming'].map((c) => (
                     <button key={c} onClick={() => setVaultCat(c)} className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${vaultCat === c ? 'bg-[#5b3bb5]' : 'bg-zinc-800 text-zinc-400'}`}>{c}</button>
                   ))}
@@ -2419,6 +3045,10 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
                         >
                           Rename
                         </button>
+                        <button className="w-full text-left text-[11px] px-2 py-1" onClick={()=>{
+                          const name=prompt('Move to bin (blank removes)',v.bin || '');
+                          if(name!==null) patchVault(v.id,{bin:name.trim()});
+                        }}>Bin · {v.bin || 'Assign'}</button>
                         <select
                           value={v.category}
                           onChange={(e) => patchVault(v.id, { category: e.target.value })}
@@ -2483,7 +3113,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         </aside>
 
         {/* Preview */}
-        <main className="relative flex-1 min-w-0 flex items-center justify-center p-3 pb-12 md:pb-3 bg-black/40">
+        <main className="relative flex-1 min-w-0 flex items-center justify-center p-3 pb-12 md:pb-3 bg-black/40 [container-type:size]">
           {/* phones: the side panels live behind this tray */}
           <div className="md:hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-20 flex gap-1 p-1 rounded-xl bg-zinc-900/90 border border-zinc-800 shadow-lg">
             <button onClick={() => setAddSheet({ mode: 'insert' })} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600"><Plus className="w-3.5 h-3.5" /> Media</button>
@@ -2494,7 +3124,8 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
           <div
             ref={previewRef}
             {...dropProps('canvas')}
-            className={`relative h-full max-h-full aspect-[9/16] rounded-lg overflow-hidden shadow-2xl bg-black ${dropTarget === 'canvas' ? 'ring-4 ring-purple-500' : ''}`}
+            style={{width:`min(100cqw, ${100*PW/PH}cqh)`,aspectRatio:String(PW/PH)}}
+            className={`relative rounded-lg overflow-hidden shadow-2xl bg-black ${dropTarget === 'canvas' ? 'ring-4 ring-purple-500' : ''}`}
           >
             {dropTarget === 'canvas' && (
               <div className="absolute inset-0 z-20 bg-purple-950/60 flex items-center justify-center text-sm font-semibold text-center px-6 pointer-events-none">
@@ -2502,6 +3133,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
               </div>
             )}
             <canvas
+              style={{filter:`url(#kfGrade) saturate(${color.saturation}) hue-rotate(${color.hue}deg) brightness(${fade})`}}
               ref={canvasRef}
               width={PW}
               height={PH}
@@ -2509,6 +3141,10 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
               onPointerDown={onCanvasPointerDown}
               className={`absolute inset-0 w-full h-full ${tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}`}
             />
+            <svg className="absolute w-0 h-0" aria-hidden="true"><filter id="kfGrade" colorInterpolationFilters="sRGB">
+              <feComponentTransfer>{channels}</feComponentTransfer>
+            </filter></svg>
+            {safe && [5,10].map(n=><div key={n} className="absolute pointer-events-none z-10 border border-dashed border-white/70" style={{inset:n+'%'}}/>)}
             {tl.captions
               .filter((c) => T >= c.startSec && T < c.endSec)
               .map((c) => (
@@ -2548,12 +3184,199 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
           <div className="md:hidden flex justify-end -mb-1">
             <button onClick={() => setPhonePanel(null)} className="text-xs font-semibold text-zinc-400">Close</button>
           </div>
+          <div className="rounded-xl bg-zinc-900 border border-zinc-700/80 overflow-hidden">
+            <details className="p-3 space-y-3" open>
+              <summary className="cursor-pointer font-bold text-violet-200">Sequence &amp; delivery</summary>
+              <details className="rounded-lg bg-zinc-950 p-2 space-y-2">
+                <summary className="cursor-pointer text-teal-200">Watermark removal · {tl.base.some(s=>s.repairOffset!==undefined)?'AI repair':tl.canvas.repair?'Auto fill':tl.canvas.trim ? tl.canvas.trim.edge+' '+tl.canvas.trim.percent+'%' : 'Off'}</summary>
+                <p className="text-zinc-400">Find a fixed top or bottom banner. Rebuild the background using nearby frames. The first pass can take several minutes.</p>
+                <button className="w-full bg-violet-700 rounded py-2 font-semibold disabled:opacity-60" disabled={!!busy} onClick={aiRepair}>AI motion repair</button>
+                <p className="text-zinc-400">Quick fill uses nearby pixels only.</p>
+                <button disabled={!!busy} className="w-full bg-teal-700 rounded py-2 font-semibold" onClick={async()=>{
+                  setPlaying(false);setBusy('Scanning for watermarks…');
+                  try{
+                    const {repair}=await apiFetch('/api/v1/clips/'+clipId+'/detect-banner',{method:'POST'});
+                    if(!repair){setToast('No stable banner detected. No changes made.');return;}
+                    commit({...tl,base:originalShots(tl),canvas:{...tl.canvas,trim:undefined,repair}});
+                    setPhonePanel(null);setToast('Banner filled. Review before saving.');
+                  }catch(e:any){setToast(e.message);}finally{setBusy(null);}
+                }}>{busy?'Please wait…':'Quick auto fill'}</button>
+                <p className="text-zinc-400">Original video only. For a manual crop, choose an edge below.</p>
+                <div className="flex gap-2">
+                  <button className="rounded bg-teal-700 py-2 flex-1" onClick={()=>commit({...tl,base:originalShots(tl),canvas:{...tl.canvas,repair:undefined,trim:{edge:'top',percent:8}}})}>Lightstream · top 8%</button>
+                  <button className="rounded bg-zinc-800 p-2" onClick={()=>commit({...tl,base:originalShots(tl),canvas:{...tl.canvas,repair:undefined,trim:undefined}})}>Off</button>
+                </div>
+                <select className="bg-zinc-800 p-2 rounded w-full" aria-label="Watermark edge" value={tl.canvas.trim?.edge??''} onChange={e=>commit({...tl,base:originalShots(tl),canvas:{...tl.canvas,repair:undefined,trim:{edge:e.target.value as 'top'|'bottom'|'left'|'right',percent:tl.canvas.trim?.percent??8}}})}>
+                  <option value="" disabled>Choose edge</option>
+                  {['top','bottom','left','right'].map(edge=><option value={edge} key={edge}>Crop {edge}</option>)}
+                </select>
+                {tl.canvas.trim&&<Slider onEnd={endLive} label="Crop %" min={1} max={30} step={1} value={tl.canvas.trim.percent} onChange={percent=>live({...tl,canvas:{...tl.canvas,repair:undefined,trim:{edge:tl.canvas.trim!.edge,percent}}})}/>}
+              </details>
+              <div className="flex gap-1">
+                <select aria-label="Frame size" className="bg-zinc-800 rounded p-1.5 min-w-0 flex-1" value={tl.width+'x'+tl.height} onChange={e=>{
+                  const [width,height]=e.target.value.split('x').map(Number); commit({...tl,width,height});
+                }}>{frames.map(([ratio,x,y])=><option key={x+'x'+y} value={x+'x'+y}>{ratio} · {x}×{y}</option>)}</select>
+                <select aria-label="Frame rate" className="bg-zinc-800 rounded p-1.5" value={tl.fps} onChange={e=>commit({...tl,fps:Number(e.target.value)})}>
+                  {[24,25,30,50,60].map(f=><option key={f} value={f}>{f} fps</option>)}
+                </select>
+              </div>
+              <div className="flex gap-2 items-center justify-between">
+                <select aria-label="Edit stage" className="rounded bg-zinc-800 p-1.5" value={tl.stage||'Assembly'} onChange={e=>commit({...tl,stage:e.target.value as Timeline['stage']})}>
+                  {['Assembly','Rough cut','Fine cut','Picture lock'].map(s=><option key={s}>{s}</option>)}
+                </select>
+                <label><input type="checkbox" checked={safe} onChange={()=>setSafe(!safe)}/> Safe margins</label>
+              </div>
+              <div className="flex gap-1">
+                <button className="bg-violet-800 rounded-lg py-2 flex-1" onClick={()=>setAddSheet({mode:'insert'})}>+ A-roll</button>
+                <button className="bg-violet-800 rounded-lg py-2 flex-1" onClick={()=>setAddSheet({mode:'broll'})}>+ B-roll</button>
+              </div>
+              <button className="w-full rounded py-2 bg-zinc-800" onClick={()=>renderNested(false)}>Nest entire timeline</button>
+              {(selBase?.assetId||selOverlay?.assetId)&&vaultById.get(selBase?.assetId||selOverlay?.assetId||'')?.tags.includes('compound')&&
+                <button className="w-full rounded py-2 bg-violet-800" onClick={()=>openNested(selBase?.assetId||selOverlay!.assetId)}>Open nested timeline</button>}
+              <button className="w-full rounded-lg py-2 bg-zinc-800 disabled:opacity-50" disabled={encoding||!meta.source?.url}
+                onClick={async()=>{setPlaying(false); if(proxy)return setProxy('');
+                  setEncoding(true);
+                  try {const result=await apiFetch('/api/v1/clips/'+clipId+'/proxy',{method:'POST'});setProxy(result.url);}
+                  catch(e:any){setToast(e.message);}finally{setEncoding(false);}
+                }}>{encoding?'Building proxy…':proxy?'Proxy active · Switch to original':'Build / use 640 px proxy'}</button>
+              <button className="text-violet-300" onClick={()=>{
+                const startSec=Math.min(clock.current.T,Math.max(0,total-0.5));
+                const c:Cue={id:uid('title'),text:'Name · Title',style:'pill',color:'#5b3bb5',size:0.048,yFrac:0.8,xFrac:0.5,anim:'slide',startSec,endSec:Math.min(startSec+3,total)};
+                commit({...tl,captions:[...tl.captions,c]});setSel({type:'caption',id:c.id});
+              }}>+ Lower third</button>
+              {Array.from(new Set([...tl.base,...tl.audio,...tl.overlays].map(x=>x.assetId).filter((id):id is string=>!!id&&!vaultById.has(id)))).map(id=>
+                <select key={id} className="w-full bg-zinc-800" value="" onChange={e=>{
+                  const replacement=e.target.value;
+                  const swap=<X extends {assetId?:string},>(x:X)=>x.assetId===id?{...x,assetId:replacement}:x;
+                  commit({...tl,base:tl.base.map(swap),audio:tl.audio.map(swap),overlays:tl.overlays.map(swap)});
+                }}><option value="">Relink missing {id}</option>{vault.filter(v=>(!tl.audio.some(x=>x.assetId===id)||v.hasAudio)&&(![...tl.base,...tl.overlays].some(x=>x.assetId===id)||v.kind!=='audio')).map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</select>)}
+              <p className="text-[11px] text-zinc-400">Proxy affects source playback only. Export uses original media.</p>
+            </details>
+            <details className="border-t border-zinc-700 p-3 space-y-3">
+              <summary className="cursor-pointer font-bold text-violet-200">RAW development</summary>
+              <p className="text-zinc-400">CinemaDNG or matching camera RAW frames in filename order at {tl.fps} fps. Files upload when selected.</p>
+              <label>White balance <select value={raw.wb} className="bg-zinc-800 p-1" onChange={e=>setRaw({...raw,wb:e.target.value})}>
+                {['camera','daylight','auto'].map(k=><option key={k}>{k}</option>)}</select></label>
+              {(['ev','red','green','blue'] as const).map(k=><Slider key={k} label={k} min={k==='ev'?-5:0.25} max={k==='ev'?5:4} value={raw[k]} step={0.05} onChange={v=>setRaw({...raw,[k]:v})}/>)}
+              <label className="block"><input type="checkbox" checked={raw.recovery} onChange={e=>setRaw({...raw,recovery:e.target.checked})}/> Blend highlights</label>
+              <label className="block"><input type="checkbox" checked={raw.half} onChange={e=>setRaw({...raw,half:e.target.checked})}/> Half-size development</label>
+              <input type="file" aria-label="Develop RAW frames" multiple accept=".dng,.nef,.arw,.cr2,.cr3,.raf,.rw2,.orf" className="w-full text-xs" onChange={e=>{void develop(Array.from(e.target.files||[]));e.target.value='';}}/>
+              <p className="text-zinc-400">ProRes 422 HQ master for export, H.264 for preview. Reimport to change development. Keep your camera originals.</p>
+            </details>
+            <details className="border-t border-zinc-700 p-3 space-y-3">
+              <summary className="cursor-pointer font-bold text-violet-200">Sync &amp; multicam</summary>
+              <p className="text-zinc-400">Align to the first source shot. Positive offset skips the beginning of the recording.</p>
+              <select aria-label="Recording" className="w-full rounded p-2 bg-zinc-800" value={angleId} onChange={e=>{setAngleId(e.target.value);setOffset(tl.angles?.find(a=>a.assetId===e.target.value)?.offset||0);}}>
+                <option value="">Select vault recording</option>
+                {vault.filter(v=>['video','audio'].includes(v.kind)).map(v=><option key={v.id} value={v.id}>{v.name}</option>)}
+              </select>
+              {angleId&&<>
+                <label>Offset in seconds <input type="number" step="0.02" className="w-20 p-1 bg-zinc-800" value={offset} onChange={e=>setOffset(Number(e.target.value))}/></label>
+                <button className="text-violet-300 block" onClick={async()=>{
+                  if(tl.base[0].kind!=='source'||tl.base[0].speed!==1)return setToast('Start with a normal-speed source shot');
+                  try{const result=await apiFetch('/api/v1/clips/'+clipId+'/sync',{method:'POST',body:JSON.stringify({assetId:angleId,start:tl.base[0].srcIn})});
+                    setOffset(result.offset);setToast('Waveform match '+Math.round(100*result.score)+'% · Review before applying');}
+                  catch(e:any){setToast(e.message);}
+                }}>Match waveform · ±20 s</button>
+                {vaultById.get(angleId)?.kind==='video'&&<button className="rounded p-1.5 bg-zinc-800" onClick={()=>{
+                  const angles=[...(tl.angles||[]).filter(a=>a.assetId!==angleId),{assetId:angleId,offset}];
+                  if(angles.length<=8)commit({...tl,angles});else setToast('Up to 8 angles');
+                }}>Add / update angle</button>}
+                {vaultById.get(angleId)?.hasAudio&&<button className="block text-violet-300" onClick={()=>{
+                  const start=Math.max(0,-offset),end=Math.min(total,vaultById.get(angleId)!.durationSec-offset);
+                  if(end<=start)return setToast('No overlap');
+                  ensureAudio(angleId);commit({...tl,audio:[...tl.audio,{id:uid('mic'),assetId:angleId,assetIn:Math.max(0,offset),start,end,track:firstFreeTrack(tl.audio,start,end),gainDb:0}]});
+                }}>Add aligned audio</button>}
+              </>}
+              {!!tl.angles?.length&&<><p>Switch from playhead to end · keep A1</p>
+                <button className="rounded p-2 bg-zinc-800" onClick={()=>switchAngle('')}>A-roll</button>
+                {tl.angles.map((a,i)=><div key={a.assetId} className="flex gap-1"><button className="rounded p-2 bg-violet-800 truncate flex-1" onClick={()=>switchAngle(a.assetId,a.offset)}>Cam {i+2} · {vaultById.get(a.assetId)?.name}</button>
+                  <button aria-label="Remove angle" onClick={()=>commit({...tl,angles:tl.angles?.filter(v=>v!==a)})}>×</button></div>)}</>}
+            </details>
+            <details className="border-t border-zinc-700 p-3 space-y-3">
+              <summary className="cursor-pointer font-bold text-violet-200">Color correction &amp; grading</summary>
+              <Scope canvas={canvasRef} time={T} color={color}/>
+              <p className="text-zinc-400">Correction · Balance the whole sequence</p>
+              {(['exposure','contrast','warmth'] as const).map(k=><Slider key={k} label={k} value={color[k]} min={k==='contrast'?0.5:-1} max={k==='contrast'?1.5:1} step={0.01}
+                onChange={v=>live({...tl,color:{...color,[k]:v}})} onEnd={endLive}/>)}
+              <p className="text-zinc-400">Grade · Creative look</p>
+              <div className="flex flex-wrap gap-1">{([['Natural',1,0],['Mono',0,0],['Punch',1.35,-6],['Muted',0.65,9]] as const).map(([label,saturation,hue])=>
+                <button key={label} className="rounded bg-zinc-800 px-2 py-1" onClick={()=>commit({...tl,color:{...color,saturation,hue}})}>{label}</button>)}</div>
+              <Slider label="Saturation" min={0} max={2} step={0.01} value={color.saturation} onChange={v=>live({...tl,color:{...color,saturation:v}})} onEnd={endLive}/>
+              <Slider label="Hue °" min={-180} max={180} step={1} value={color.hue} onChange={v=>live({...tl,color:{...color,hue:v}})} onEnd={endLive}/>
+              <label className="block">3D LUT · export only
+                <input type="file" accept=".cube" className="block w-full text-[11px]" onChange={async e=>{
+                  const file=e.target.files?.[0];if(!file)return;
+                  if(file.size>400000)return setToast('Use a .cube file up to 400 KB and 17 grid points');
+                  const cube=await file.text();commit({...tl,lut:{name:file.name,cube}});
+                }}/>
+              </label>
+              {tl.lut&&<button className="block text-violet-300" onClick={()=>commit({...tl,lut:undefined})}>{tl.lut.name} ×</button>}
+              <button className="text-violet-300" onClick={()=>commit({...tl,color:undefined,lut:undefined})}>Reset color</button>
+            </details>
+            <details className="border-t border-zinc-700 p-3 space-y-3">
+              <summary className="cursor-pointer font-bold text-violet-200">Audio mastering · Export</summary>
+              {(['bass','treble','volume'] as const).map(k=><Slider key={k} label={k+' dB'} min={k==='volume'?-40:-12} max={k==='volume'?6:12} step={0.5} value={mix[k]} onChange={v=>live({...tl,mix:{...mix,[k]:v}})} onEnd={endLive}/>)}
+              {(['compressor','denoise'] as const).map(k=><label key={k} className="block capitalize"><input type="checkbox" checked={mix[k]} onChange={e=>commit({...tl,mix:{...mix,[k]:e.target.checked}})}/> {k}</label>)}
+              <label className="flex justify-between items-center">Loudness target<select className="rounded p-1 bg-zinc-800" value={mix.lufs} onChange={e=>commit({...tl,mix:{...mix,lufs:Number(e.target.value)}})}>
+                {[0,-14,-16,-18,-23].map(v=><option key={v} value={v}>{v?v+' LUFS':'Off'}</option>)}</select></label>
+              <p className="text-zinc-400">Single-pass loudness before final volume and peak limiting. Preview plays the unmastered mix.</p>
+              <button className="text-violet-300" onClick={()=>commit({...tl,mix:undefined})}>Reset mastering</button>
+            </details>
+            <details className="border-t border-zinc-700 p-3 space-y-3">
+              <summary className="cursor-pointer font-bold text-violet-200">Encoding &amp; exchange</summary>
+              <p className="text-zinc-400">MP4 · H.264 · 8-bit 4:2:0 · AAC</p>
+              <select aria-label="Rate control" className="w-full p-2 rounded bg-zinc-800" value={output.rate} onChange={e=>commit({...tl,output:{...output,rate:e.target.value as typeof output.rate}})}>
+                <option value="auto">Automatic bitrate</option><option value="vbr">Variable bitrate</option><option value="cbr">Constant bitrate</option>
+              </select>
+              {output.rate!=='auto'&&<Slider label="Video Mbps" value={output.mbps} min={1} max={100} step={1} onChange={v=>live({...tl,output:{...output,mbps:v}})} onEnd={endLive}/>}
+              {(['fadeIn','fadeOut'] as const).map(k=><Slider key={k} label={k==='fadeIn'?'Fade from black · s':'Fade to black · s'} min={0} max={5} step={0.05} value={output[k]} onChange={v=>live({...tl,output:{...output,[k]:v}})} onEnd={endLive}/>)}
+              <label className="block"><input type="checkbox" checked={output.blend} onChange={e=>commit({...tl,output:{...output,flow:false,blend:e.target.checked}})}/> Blend slow-motion frames on export</label>
+              <label className="block"><input type="checkbox" checked={!!output.flow} onChange={e=>commit({...tl,output:{...output,blend:false,flow:e.target.checked}})}/> Optical flow · slow shots over 0.5 s</label>
+              <label className="block"><input type="checkbox" checked={!!output.rec709} onChange={e=>commit({...tl,output:{...output,rec709:e.target.checked}})}/> Rec.709 matrix and SDR tags</label>
+              <button className="text-violet-300" onClick={async()=>{
+                if(!(await save()))return;
+                setBusy('Creating compound snapshot…');
+                try{
+                  const {item}=await apiFetch('/api/v1/clips/'+clipId+'/delivery/compound',{method:'POST'});
+                  setVault(items=>[item,...items]);setToast('Rendered compound added to Media vault → Clips');
+                }catch(e:any){setToast(e.message);}finally{setBusy(null);}
+              }}>Render sequence as vault clip</button>
+              <p>Additional file · original media</p>
+              <select className="w-full rounded bg-zinc-800 p-2" aria-label="Additional file" value={delivery} onChange={e=>setDelivery(e.target.value)}>
+                <option value="hevc">HEVC · 10-bit MP4</option><option value="mkv">H.264 · MKV</option>
+                <option value="prores">ProRes 422 HQ · MOV</option><option value="dnxhr">DNxHR HQ · MOV</option>
+                <option value="exchange">Editing package · FCPXML + OTIO + XML</option>
+                <option value="aaf">AAF · two embedded stereo stems</option><option value="a1">A1 only · WAV</option><option value="fx">A2–4 only · WAV</option>
+              </select>
+              <button className="w-full rounded p-2 bg-violet-700" disabled={!!parents.length} onClick={deliver}>Render and download copy</button>
+              {download&&<div className="p-2 bg-emerald-950 rounded flex gap-2 items-center">
+                <a className="flex-1 break-all text-emerald-200 underline" href={download.url} download={download.name}>
+                  Download again · {download.name} ({(download.size/1048576).toFixed(1)} MB)
+                </a>
+                <button onClick={()=>setDownload(null)} aria-label="Dismiss download">✕</button>
+              </div>}
+              {!!parents.length&&<p>Apply to parent before delivery.</p>}
+              {delivery==='exchange'&&<p>Includes full referenced media, an editable OTIO timeline and a ProRes master with cuts for Final Cut and Premiere. Large download. Extract before importing.</p>}
+              <p className="text-zinc-400">Bitrate controls apply to H.264. WAV tracks are pre-master. Large files need extra memory.</p>
+              <div className="flex gap-2 text-violet-300"><button onClick={()=>downloadEdit(false)}>Timeline JSON</button><button disabled={tl.base.some(s=>s.kind==='freeze'||s.speed!==1||!!s.endSpeed)} className="disabled:opacity-40" onClick={()=>downloadEdit(true)}>Cuts EDL</button><button disabled={tl.base.some(s=>s.kind==='freeze'||s.speed!==1||!!s.endSpeed)} className="disabled:opacity-40" onClick={()=>downloadEdit(false,true)}>XML</button></div>
+              <p className="text-zinc-400">EDL and offline XML include normal-speed V1 cuts only. Relink media after import. JSON references media by ID.</p>
+            </details>
+          </div>
           {selOverlay && kNow ? (
             <>
               <div className="flex items-center justify-between">
-                <p className="font-bold uppercase tracking-wider text-zinc-400 text-[11px]">Overlay {selOverlay.track - 1}</p>
+                <p className="font-bold uppercase tracking-wider text-zinc-400 text-[11px]">{selOverlay.fullFrame ? "B-roll" : "Overlay"} {selOverlay.track - 1}</p>
                 <button onClick={deleteSelected} className="p-1 rounded hover:bg-rose-950 text-rose-400" aria-label="Delete"><Trash2 className="w-3.5 h-3.5" /></button>
               </div>
+              {vaultById.get(selOverlay.assetId)?.kind==='video'&&
+                <button className="rounded bg-teal-700 w-full py-3 flex items-center justify-center gap-2 font-semibold"
+                  onClick={()=>{setPlaying(false);setAutoTrack(true);}}><Crosshair className="w-4 h-4"/>Tap to track</button>}
+              <button className="rounded bg-violet-700 w-full py-2" onClick={()=>{setPlaying(false);setTracing(true);}}>Rotoscope · {selOverlay.roto?'Edit path':'Trace subject'}</button>
+              {selOverlay.roto&&<button onClick={()=>patchOverlay(selOverlay.id,{roto:undefined})}>Remove traced mask</button>}
+              <select aria-label="Overlay mask" className="w-full bg-zinc-800 rounded p-2" value={selOverlay.mask||''} onChange={e=>patchOverlay(selOverlay.id,{mask:(e.target.value||undefined) as OverlayItem['mask']})}>
+                <option value="">No mask</option><option value="ellipse">Ellipse mask</option><option value="rectangle">Rectangle mask</option>
+              </select>
               <p className="text-zinc-400 truncate">{vaultById.get(selOverlay.assetId)?.name}</p>
               <label className="flex items-center gap-2 text-[11px]">
                 <input type="checkbox" checked={autoKey} onChange={(e) => setAutoKey(e.target.checked)} className="accent-purple-500" />
@@ -2669,20 +3492,44 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
               </div>
               <p className="text-zinc-400">{vaultById.get(selAudio.assetId)?.name}</p>
               <p className="text-[10px] text-zinc-500">Normalised to −3 dB peak; gain is applied on top.</p>
+              <p>Volume keyframes · relative to gain</p>
+              <div className="flex gap-1">{[-60,-12,-6,0,3].map(v=><button key={v} className="p-1 rounded bg-zinc-800" onClick={()=>{
+                const t=T-selAudio.start;
+                if(t<0 || T>selAudio.end)return setToast('Move the playhead into the sound first');
+                const levels=[...(selAudio.levels||[]).filter(k=>Math.abs(k.t-t)>0.01),{t,v}].sort((a,b)=>a.t-b.t);
+                if(levels.length<=40)commit({...tl,audio:tl.audio.map(a=>a===selAudio?{...a,levels}:a)});
+              }}>{v} dB</button>)}</div>
+              {selAudio.levels?.map(k=><button className="block text-violet-300" key={k.t} onClick={()=>commit({...tl,audio:tl.audio.map(a=>a===selAudio?{...a,levels:a.levels?.filter(x=>x!==k)}:a)})}>{k.t.toFixed(2)} s · {k.v} dB ×</button>)}
               <Slider onEnd={endLive} label="Gain" value={selAudio.gainDb} min={-24} max={6} step={0.5} onChange={(v) => live({ ...tl, audio: tl.audio.map((a) => (a.id === selAudio.id ? { ...a, gainDb: v } : a)) })} fmtv={(v) => `${v > 0 ? '+' : ''}${v} dB`} />
             </>
           ) : selBase ? (
             <>
               <div className="flex items-center justify-between">
-                <p className="font-bold uppercase text-zinc-400 text-[11px]">Main video · {selBase.kind === 'freeze' ? 'Freeze frame' : selBase.kind === 'asset' ? 'Inserted clip' : 'Gameplay'}</p>
+                <p className="font-bold uppercase text-zinc-400 text-[11px]">A-roll · {selBase.kind === 'freeze' ? 'Freeze frame' : selBase.kind === 'asset' ? 'Inserted clip' : 'Gameplay'}</p>
                 <button onClick={deleteSelected} disabled={tl.base.length <= 1} className="p-1 rounded hover:bg-rose-950 text-rose-400 disabled:opacity-30" aria-label="Delete"><Trash2 className="w-3.5 h-3.5" /></button>
               </div>
               <p className="text-zinc-400">{segDur(selBase).toFixed(2)} s on the timeline</p>
+              <div className="flex gap-1">
+                {(['Roll','Slip','Slide'] as const).map(kind=><div key={kind} className="flex-1 text-center rounded bg-zinc-800 p-1">
+                  <p>{kind}</p>{[-1,1].map(d=><button key={d} className="px-1 py-1 text-violet-200" onClick={()=>adjust(kind,d)}>{d<0?'−1f':'+1f'}</button>)}
+                </div>)}
+              </div>
+              {idx>0 && <div className="p-2 space-y-2 rounded bg-zinc-800">
+                <p className="font-bold">Audio at incoming cut</p>
+                <div className="flex gap-1">{([-1,0,1]).map(d=><button key={d}
+                  disabled={d<0?early===0:d>0?late===0:false}
+                  className={`flex-1 py-1 rounded disabled:opacity-30 ${Math.sign(shift)===d?'bg-violet-700':'bg-zinc-700'}`}
+                  onClick={()=>commit({...tl,base:tl.base.map((s,i)=>i===idx?{...s,audioCut:clamp(d*0.5,early,late)}:s)})}>
+                  {d<0?'J-cut':d>0?'L-cut':'Hard'}</button>)}</div>
+                {(early<0||late>0)&&<Slider label="Audio offset" fmtv={v=>v.toFixed(2)+' s'} min={early} max={late} value={shift} step={0.01} onEnd={endLive}
+                  onChange={v=>live({...tl,base:tl.base.map((s,i)=>i===idx?{...s,audioCut:v}:s)})}/>}
+                <p className="text-zinc-400">J starts incoming audio early. L carries outgoing audio forward. Trim clips to leave spare audio.</p>
+              </div>}
               {tl.base.findIndex((s) => s.id === selBase.id) > 0 && (
                 <div className="space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-zinc-500">Transition into this clip</span>
-                  <div className="grid grid-cols-5 gap-1">
-                    {(['none', 'flash', 'zoom', 'whip', 'glitch'] as Transition[]).map((t) => (
+                  <span className="text-[10px] font-bold uppercase text-zinc-500">Transition into this clip</span><p className="text-[10px] text-zinc-400">Dissolve and wipe hold the outgoing frame. Play across the cut to preview.</p>
+                  <div className="grid grid-cols-4 gap-1">
+                    {(['none', 'flash', 'zoom', 'whip', 'glitch','dissolve','wipe'] as Transition[]).map((t) => (
                       <button key={t} onClick={() => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, transitionIn: t } : s)) })} className={`py-1 rounded text-[10px] capitalize ${(selBase.transitionIn || 'none') === t ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`}>{t}</button>
                     ))}
                   </div>
@@ -2690,6 +3537,10 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
               )}
               {selBase.kind !== 'freeze' && (
                 <>
+                  <div className="flex gap-2 items-center">Ramp to {selBase.endSpeed?.toFixed(2)}× {[0.5,1,2].map(rate=><button key={rate} className="rounded p-1 bg-zinc-800" onClick={()=>ramp(selBase,rate)}>{rate}×</button>)}</div>
+                  {selBase.endSpeed && <><Slider label="End speed" value={selBase.endSpeed} min={0.25} max={4} step={0.05} onChange={v=>ramp(selBase,v)} />
+                    <button onClick={()=>ramp(selBase,selBase.speed)}>Clear ramp</button>
+                    <p className="text-zinc-400">Split for more speed points. Clear the ramp for J/L or rolling edits.</p></>}
                   <Slider onEnd={endLive} label="Speed" value={selBase.speed} min={0.25} max={4} step={0.05} onChange={(v) => live({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, speed: v } : s)) })} fmtv={(v) => `${v.toFixed(2)}x`} />
                   <label className="flex items-center gap-2 text-[11px]">
                     <input type="checkbox" checked={selBase.preservePitch} onChange={(e) => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, preservePitch: e.target.checked } : s)) })} className="accent-purple-500" /> Preserve pitch
@@ -2782,7 +3633,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
           <button onClick={togglePlay} className="p-1.5 rounded-full bg-white text-black" aria-label={playing ? 'Pause' : 'Play'}>
             {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
           </button>
-          <span className="text-xs font-mono text-zinc-400 tabular-nums">{fmt(T)} / {fmt(total)}</span>
+          <span className="text-xs font-mono text-zinc-400 tabular-nums">{timecode(T,tl.fps)} / {timecode(total,tl.fps)}</span>
           <button onClick={() => setAddSheet({ mode: 'insert' })} className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold" title="Add media at the playhead (A)">
             <Plus className="w-3.5 h-3.5" /> Add
           </button>
@@ -2863,7 +3714,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
                   {row === 'v1' &&
                     tl.base.map((s, i) => {
                       const d = segDur(s);
-                      const label = `${s.transitionIn && s.transitionIn !== 'none' ? `⚡${s.transitionIn} · ` : ''}${s.kind === 'freeze' ? '❄ Freeze' : s.kind === 'asset' ? `🎬 ${vaultById.get(s.assetId || '')?.name || 'Cutaway'}` : `Gameplay${s.speed !== 1 ? ` · ${s.speed}x` : ''}`}`;
+                      const label = `${s.endSpeed?s.speed+'→'+s.endSpeed+'× · ':''}${s.transitionIn && s.transitionIn !== 'none' ? `⚡${s.transitionIn} · ` : ''}${s.kind === 'freeze' ? '❄ Freeze' : s.kind === 'asset' ? `🎬 ${vaultById.get(s.assetId || '')?.name || 'Cutaway'}` : `Gameplay${s.speed !== 1 ? ` · ${s.speed}x` : ''}`}`;
                       return (
                         <div
                           key={s.id}
@@ -2877,7 +3728,7 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
                           } ${sel?.type === 'base' && sel.id === s.id ? 'ring-2 ring-white' : ''}`}
                           style={{ left: segStarts[i] * pxPerSec, width: Math.max(4, d * pxPerSec - 1) }}
                         >
-                          <span className="truncate pointer-events-none">{label}</span>
+                          <span className="truncate pointer-events-none">A-roll · {label}</span>
                           <Handle side="l" active={sel?.type === 'base' && sel.id === s.id} onPointerDown={(e) => trimBase(e, s.id, 'l')} />
                           <Handle side="r" active={sel?.type === 'base' && sel.id === s.id} onPointerDown={(e) => trimBase(e, s.id, 'r')} />
                         </div>
@@ -2885,7 +3736,9 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
                     })}
                   {row === 'a1' &&
                     tl.base.map((s, i) => (
-                      <div key={s.id} className={`absolute top-1 bottom-1 rounded-sm ${s.kind === 'freeze' || s.muted ? 'bg-zinc-800' : 'bg-emerald-900/70'}`} style={{ left: segStarts[i] * pxPerSec, width: Math.max(2, segDur(s) * pxPerSec - 1) }} />
+                      <div key={s.id} className={`absolute top-1 bottom-1 rounded-sm ${s.kind === 'freeze' || s.muted ? 'bg-zinc-800' : 'bg-emerald-900/70'}`} style={{ left: (segStarts[i]+audioEdge(tl,i))*pxPerSec, width: Math.max(2,(segDur(s)+audioEdge(tl,i+1)-audioEdge(tl,i))*pxPerSec-1) }}>
+                        <span className="text-[10px] pl-1">{audioEdge(tl,i)<0?'J-cut':audioEdge(tl,i)>0?'L-cut':''}</span>
+                      </div>
                     ))}
                   {row === 'cam' &&
                     tl.camera.map((k, i) => (
@@ -3004,7 +3857,10 @@ export const NleEditorPage: React.FC<{ clipId: string }> = ({ clipId }) => {
         />
       )}
       {job?.status === 'done' && job.videoUrl && (
-        <a href={`${API_BASE}${job.videoUrl}`} target="_blank" rel="noreferrer" className="fixed top-14 right-4 z-50 bg-emerald-600 text-xs font-semibold px-3 py-2 rounded-lg shadow-xl" onClick={() => setJob(null)}>
+        <a href={`/workspace?tab=publish&ready=${encodeURIComponent(clipId)}`} className="fixed bottom-32 right-4 z-50 bg-violet-700 text-white text-xs font-semibold px-4 py-3 rounded-lg shadow-xl">Review for publishing</a>
+      )}
+      {job?.status === 'done' && job.videoUrl && (
+        <a href={`${API_BASE}${job.videoUrl}`} target="_blank" rel="noreferrer" className="fixed bottom-20 right-4 z-50 bg-emerald-600 text-xs font-semibold px-3 py-2 rounded-lg shadow-xl" onClick={() => setJob(null)}>
           ✓ Export ready — open video
         </a>
       )}

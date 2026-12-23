@@ -3,6 +3,8 @@ import { create } from 'zustand';
 export type WorkspaceTab =
   | 'home'
   | 'projects'
+  | 'live'
+  | 'publish'
   | 'exported'
   | 'calendar'
   | 'analytics'
@@ -64,7 +66,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTab: (() => {
     try {
       const t = new URLSearchParams(window.location.search).get('tab');
-      return (['home', 'projects', 'exported', 'calendar', 'analytics', 'brand-kit', 'shared'].includes(t || '') ? t : 'home') as WorkspaceTab;
+      return (['home', 'projects', 'live', 'publish', 'exported', 'calendar', 'analytics', 'brand-kit', 'shared'].includes(t || '') ? t : 'home') as WorkspaceTab;
     } catch {
       return 'home' as WorkspaceTab;
     }

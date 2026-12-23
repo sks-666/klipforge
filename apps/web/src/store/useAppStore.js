@@ -8,7 +8,7 @@ export const useAppStore = create((set, get) => ({
     activeTab: (() => {
         try {
             const t = new URLSearchParams(window.location.search).get('tab');
-            return (['home', 'projects', 'exported', 'calendar', 'analytics', 'brand-kit', 'shared'].includes(t || '') ? t : 'home');
+            return (['home', 'projects', 'live', 'publish', 'exported', 'calendar', 'analytics', 'brand-kit', 'shared'].includes(t || '') ? t : 'home');
         }
         catch {
             return 'home';

@@ -1,11 +1,12 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Home, FolderKanban, Calendar, BarChart3, Menu } from 'lucide-react';
+import { Home, FolderKanban, Send, Calendar, BarChart3, Menu } from 'lucide-react';
 import { useAppStore, WorkspaceTab } from '../../store/useAppStore';
 
 const TABS: { id: WorkspaceTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'projects', label: 'Projects', icon: FolderKanban },
+  { id: 'publish', label: 'Publish', icon: Send },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
 ];
@@ -23,7 +24,7 @@ export const MobileNav: React.FC = () => {
       aria-label="Primary"
       className="lg:hidden fixed inset-x-0 bottom-0 z-30 bg-white/95 dark:bg-zinc-900/95 backdrop-blur border-t border-zinc-200 dark:border-zinc-800 pb-safe"
     >
-      <ul className="grid grid-cols-5 h-14">
+      <ul className="grid grid-cols-6 h-14">
         {TABS.map(({ id, label, icon: Icon }) => {
           const active = activeTab === id;
           return (

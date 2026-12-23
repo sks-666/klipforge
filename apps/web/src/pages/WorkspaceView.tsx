@@ -1,3 +1,9 @@
+import {TitleEdit} from './TitleEdit';
+import {BulkDeleteDialog, DeletionToolbar, formatDiskSpace, useDeletionSelection} from './BulkDelete';
+import type {DeletionItem} from './BulkDelete';
+import {PublishPanel} from '../components/planner/PublishPanel';
+import {usePlannerStore} from '../store/usePlannerStore';
+import {LivePanel} from "./LivePanel";
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -39,7 +45,7 @@ const ROTATING_SUGGESTIONS = [
 
 export const WorkspaceView: React.FC = () => {
   const navigate = useNavigate();
-  const { activeTab, activeWorkspace, setUpgradeModalOpen } = useAppStore();
+  const { activeTab, activeWorkspace, setActiveTab, setUpgradeModalOpen } = useAppStore();
 
   // Home state
   const [videoUrl, setVideoUrl] = useState('');
@@ -91,6 +97,10 @@ export const WorkspaceView: React.FC = () => {
   const [copiedFolderId, setCopiedFolderId] = useState<string | null>(null);
   const [folders, setFolders] = useState<any[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [projectSearch, setProjectSearch] = useState('');
+  const projectSelection = useDeletionSelection();
+  const [projectBulk, setProjectBulk] = useState<{ workspaceId: string | undefined; items: DeletionItem[] } | null>(null);
+  const [bulkMessage, setBulkMessage] = useState('');
   const [loadingProjects, setLoadingProjects] = useState(false);
 
   // Exported state
@@ -101,7 +111,9 @@ export const WorkspaceView: React.FC = () => {
     editor: exportedVideos.filter((v) => v.source === 'editor').length,
     auto: exportedVideos.filter((v) => v.source !== 'editor').length,
   };
-  const visibleExports = exportedVideos.filter((v) =>
+  const publishing=activeTab==='publish';
+  const focusId=new URLSearchParams(window.location.search).get('ready');
+  const visibleExports = exportedVideos.filter(v=>!publishing||v.status==='done').sort((a,b)=>Number(b.clip_id===focusId)-Number(a.clip_id===focusId)).filter((v) =>
     exportFilter === 'all' ? true : exportFilter === 'editor' ? v.source === 'editor' : v.source !== 'editor'
   );
 
@@ -118,7 +130,7 @@ export const WorkspaceView: React.FC = () => {
     setLoadingProjects(true);
     try {
       const [projRes, folderRes] = await Promise.all([
-        apiFetch('/api/v1/vizard-video/list', { method: 'POST', body: '{}' }),
+        apiFetch('/api/v1/vizard-video/list', { method: 'POST', body: JSON.stringify({ showAll: activeTab === 'projects' }) }),
         apiFetch('/api/v1/folder/get-folder-tree'),
       ]);
       setProjects(projRes.data?.list || []);
@@ -130,12 +142,18 @@ export const WorkspaceView: React.FC = () => {
 
   useEffect(() => {
     loadWorkspaceData();
-    if (activeTab === 'exported') {
+    if (activeTab === 'exported'||publishing) {
       apiFetch('/api/v1/final-video/list', { method: 'POST', body: '{}' })
         .then((r) => setExportedVideos(r.data?.list || []))
         .catch(() => {});
     }
   }, [activeTab, activeWorkspace?.id]);
+
+  useEffect(() => {
+    projectSelection.clear();
+    setProjectBulk(null);
+    setBulkMessage('');
+  }, [activeWorkspace?.id]);
 
   const handleFileUpload = async (file: File) => {
     setUploadingFile(true);
@@ -245,15 +263,29 @@ export const WorkspaceView: React.FC = () => {
     }
   };
 
-  const filteredProjects = selectedFolderId
-    ? projects.filter((p) => p.folder_id === selectedFolderId)
-    : projects;
+  const projectQuery = projectSearch.trim().toLowerCase();
+  const filteredProjects = projects.filter(project =>
+    (!selectedFolderId || project.folder_id === selectedFolderId) &&
+    project.name.toLowerCase().includes(projectQuery)
+  );
+  const selectedProjects = projects.filter(project => projectSelection.ids.includes(project.id));
 
   return (
     <div className="max-w-7xl mx-auto space-y-8">
+      {activeTab === 'live' && <LivePanel key={activeWorkspace?.id} />}
       {/* TAB 1: HOME */}
       {activeTab === 'home' && (
         <>
+          <button
+            type="button"
+            className="rounded-xl border border-zinc-200 px-4 py-2.5 text-sm font-semibold text-[#5b3bb5] hover:bg-purple-50 dark:border-zinc-700 dark:text-violet-300 dark:hover:bg-purple-950"
+            onClick={() => {
+              setActiveTab('live');
+              navigate('/workspace?tab=live');
+            }}
+          >
+            Open Live Clipping
+          </button>
           {/* Soft Lavender Hero Card */}
           <div className="rounded-3xl bg-gradient-to-br from-[#f3effe] via-[#f9f0ff] to-[#fdeeff] dark:from-purple-950/50 dark:via-zinc-900 dark:to-fuchsia-950/40 border border-purple-200/70 dark:border-purple-900/50 p-5 sm:p-8 lg:p-10 text-center space-y-6 shadow-xs">
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-zinc-900 dark:text-white">
@@ -427,10 +459,9 @@ export const WorkspaceView: React.FC = () => {
               {projects.map((p) => (
                 <div
                   key={p.id}
-                  onClick={() => navigate(`/project/${p.id}`)}
-                  className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden hover:shadow-md transition cursor-pointer"
+                  className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden hover:shadow-md transition"
                 >
-                  <div className="h-36 bg-gradient-to-tr from-zinc-900 via-purple-950 to-fuchsia-950 relative flex items-center justify-center text-white">
+                  <a href={`/project/${p.id}`} target="_blank" rel="noopener" aria-label={`Open project · ${p.name} (new tab)`} className="h-36 bg-gradient-to-tr from-zinc-900 via-purple-950 to-fuchsia-950 relative flex items-center justify-center text-white">
                     <Play className="w-8 h-8 opacity-80" />
                     {isFree && (
                       <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-amber-500/90 text-white text-[10px] font-bold">
@@ -440,9 +471,9 @@ export const WorkspaceView: React.FC = () => {
                     <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-black/70 text-[10px] font-semibold uppercase">
                       {p.status}
                     </span>
-                  </div>
+                  </a>
                   <div className="p-3.5">
-                    <h4 className="text-xs font-bold truncate">{p.name}</h4>
+                    <TitleEdit kind="project" id={p.id} value={p.name} onSaved={name=>setProjects(list=>list.map(x=>x.id===p.id?{...x,name}:x))}/>
                     <p className="text-[11px] text-zinc-400 mt-1 flex items-center gap-1">
                       <Clock className="w-3 h-3" /> Updated{' '}
                       {new Date(p.updated_at).toLocaleDateString()}
@@ -546,6 +577,37 @@ export const WorkspaceView: React.FC = () => {
           </div>
 
           {/* Folders Bar (supports Drag-and-Drop of Project Cards) */}
+          <input
+            type="search"
+            aria-label="Search projects"
+            placeholder="Search projects by title"
+            value={projectSearch}
+            onChange={event => setProjectSearch(event.target.value)}
+            className="w-full rounded-xl border border-zinc-200 bg-transparent px-3 py-2.5 text-sm dark:border-zinc-700 sm:max-w-sm"
+          />
+          {bulkMessage && <p role="status" className="text-sm text-zinc-500">{bulkMessage}</p>}
+          {!loadingProjects && (
+            <DeletionToolbar
+              count={selectedProjects.length}
+              visibleCount={filteredProjects.length}
+              onSelectVisible={() => projectSelection.selectVisible(filteredProjects.map(project => project.id))}
+              onClear={projectSelection.clear}
+              onReview={() => setProjectBulk({
+                workspaceId: activeWorkspace?.id,
+                items: selectedProjects.map(project => ({ id: project.id, title: project.name })),
+              })}
+            />
+          )}
+          {projectBulk && projectBulk.workspaceId === activeWorkspace?.id && (
+            <BulkDeleteDialog scope="projects" items={projectBulk.items} onClose={() => setProjectBulk(null)}
+              onDeleted={result => {
+                const ids = new Set(projectBulk.items.map(item => item.id));
+                setProjects(current => current.filter(project => !ids.has(project.id)));
+                projectSelection.clear();
+                setProjectBulk(null);
+                setBulkMessage(`Deleted ${result.deleted} permanently. Estimated space freed: ${formatDiskSpace(result.estimatedBytes)}.`);
+              }} />
+          )}
           {folders.length > 0 && (
             <div className="flex items-center gap-2 flex-wrap">
               <button
@@ -596,6 +658,10 @@ export const WorkspaceView: React.FC = () => {
                 />
               ))}
             </div>
+          ) : filteredProjects.length === 0 ? (
+            <p role="status" className="text-sm text-zinc-500">
+              {projectQuery ? 'No projects match your search.' : 'No projects here yet.'}
+            </p>
           ) : (
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
               {filteredProjects.map((p) => (
@@ -603,20 +669,24 @@ export const WorkspaceView: React.FC = () => {
                   key={p.id}
                   draggable
                   onDragStart={(e) => e.dataTransfer.setData('text/project-id', p.id)}
-                  onClick={() => navigate(`/project/${p.id}`)}
-                  className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden hover:shadow-md transition cursor-pointer group"
+                  className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden hover:shadow-md transition group"
                 >
-                  <div className="h-36 bg-gradient-to-tr from-zinc-900 via-purple-950 to-indigo-950 relative flex items-center justify-center text-white">
+                  <label className="flex w-fit items-center gap-2 px-3 py-2 text-xs font-semibold">
+                    <input type="checkbox" aria-label={'Select project · ' + p.name}
+                      checked={projectSelection.ids.includes(p.id)} onChange={() => projectSelection.toggle(p.id)} />
+                    Select
+                  </label>
+                  <a href={`/project/${p.id}`} target="_blank" rel="noopener" aria-label={`Open project · ${p.name} (new tab)`} className="h-36 bg-gradient-to-tr from-zinc-900 via-purple-950 to-indigo-950 relative flex items-center justify-center text-white">
                     <Play className="w-8 h-8 opacity-80 group-hover:scale-110 transition" />
                     {isFree && (
                       <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold">
                         Expires in 3 days
                       </span>
                     )}
-                  </div>
+                  </a>
                   <div className="p-3.5 flex items-center justify-between">
                     <div className="truncate">
-                      <h4 className="text-xs font-bold truncate">{p.name}</h4>
+                      <TitleEdit kind="project" id={p.id} value={p.name} onSaved={name=>setProjects(list=>list.map(x=>x.id===p.id?{...x,name}:x))}/>
                       <p className="text-[11px] text-zinc-400">
                         {new Date(p.updated_at).toLocaleDateString()}
                       </p>
@@ -697,11 +767,12 @@ export const WorkspaceView: React.FC = () => {
         </div>
       )}
 
+      {publishing&&<PublishPanel key={activeWorkspace?.id}/>}
       {/* TAB 3: EXPORTED */}
-      {activeTab === 'exported' && (
+      {(activeTab === 'exported'||publishing) && (
         <div className="space-y-6">
           <div className="flex items-center justify-between">
-            <h1 className="text-xl font-bold">Exported Videos</h1>
+            <h1 className="text-xl font-bold">{publishing?"Ready to post":"Exported Videos"}</h1>
             <span className="text-xs text-zinc-500">{visibleExports.length} items · Last created</span>
           </div>
           <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Filter exported videos">
@@ -768,7 +839,11 @@ export const WorkspaceView: React.FC = () => {
                     </span>
                   </div>
                   <div className="p-3.5 space-y-2">
-                    <p className="text-xs font-bold truncate">{v.clip?.title || 'clip.mp4'}</p>
+                    {clipId&&v.status==='done'&&<button className="w-full rounded-xl bg-[#5b3bb5] text-white py-3 font-semibold text-sm" onClick={()=>{
+                      if(!publishing)useAppStore.getState().setActiveTab('publish');
+                      usePlannerStore.getState().openComposer({clipId,fromPublish:true});
+                    }}>Prepare post</button>}
+                    {clipId&&<TitleEdit kind="video" id={clipId} value={v.clip?.title||''} onSaved={title=>setExportedVideos(list=>list.map(x=>x.id===v.id?{...x,clip:{...x.clip,title}}:x))}/>}
                     <span
                       className={`inline-block px-2 py-0.5 rounded text-[10px] font-semibold ${
                         v.source === 'editor' ? 'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300' : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300'
@@ -778,7 +853,7 @@ export const WorkspaceView: React.FC = () => {
                     </span>
                     <div className="flex items-center justify-between text-[11px] text-zinc-400">
                       <span>{new Date(v.created_at).toLocaleDateString()}</span>
-                      <div className="flex items-center gap-3">
+                      <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
                         {clipId && (
                           <a
                             href={`${apiBase}/media/clips/${clipId}.mp4?download=1`}
@@ -788,12 +863,16 @@ export const WorkspaceView: React.FC = () => {
                             <Download className="w-3.5 h-3.5" /> MP4
                           </a>
                         )}
-                        <button
-                          onClick={() => navigate(`/project/${v.clip?.project_id}`)}
-                          className="text-[#5b3bb5] font-semibold flex items-center gap-1"
-                        >
-                          Open
-                        </button>
+                        {clipId && (
+                          <a href={`/editor?clipId=${clipId}`} target="_blank" rel="noopener" className="text-[#5b3bb5] font-semibold">
+                            Open video ↗
+                          </a>
+                        )}
+                        {v.clip?.project_id && (
+                          <a href={`/project/${v.clip.project_id}`} target="_blank" rel="noopener" className="text-[#5b3bb5] font-semibold">
+                            Open project ↗
+                          </a>
+                        )}
                       </div>
                     </div>
                   </div>

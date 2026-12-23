@@ -256,7 +256,7 @@ export async function openApiRoutes(app: FastifyInstance) {
       projectName: project.name,
       shareLink: `${baseUrl}/share/${shareToken}`,
       videos: isDone
-        ? project.clips.map((c) => {
+        ? project.clips.map((c: import('@prisma/client').Prisma.ClipGetPayload<{include:{final_videos:true}}>) => {
             const fv = c.final_videos[0];
             return {
               videoId: fv?.id || c.id,
@@ -308,7 +308,7 @@ export async function openApiRoutes(app: FastifyInstance) {
 
     return {
       code: 2000,
-      publishAccounts: accounts.map((a) => ({
+      publishAccounts: accounts.map((a: import('@prisma/client').SocialAccount) => ({
         id: a.id,
         platform: a.platform,
         username: a.username,

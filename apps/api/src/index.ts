@@ -18,7 +18,7 @@ import { startPlannerWorker } from './services/social/scheduler.worker';
 import { repairMissingProjectSourceVideos } from './services/clipping.pipeline';
 
 export function buildServer() {
-  const app = Fastify({ logger: process.env.NODE_ENV !== 'test' });
+  const app = Fastify({ logger: process.env.NODE_ENV === 'test' ? false : {serializers:{req(req){return {method:req.method,url:req.url?.split('?')[0]}}}} });
 
   app.register(cors, {
     origin: process.env.WEB_ORIGIN || 'http://localhost:5173',
@@ -63,7 +63,7 @@ if (require.main === module) {
   const app = buildServer();
   const port = Number(process.env.PORT || 4000);
   app
-    .listen({ port, host: '0.0.0.0' })
+    .listen({ port, host: '127.0.0.1' })
     .then(() => {
       startPlannerWorker();
       repairMissingProjectSourceVideos().catch((e) =>

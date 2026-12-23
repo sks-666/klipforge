@@ -52,7 +52,7 @@ export function metaAuthUrl(state: string): string {
     client_id: e.id,
     redirect_uri: e.redirect,
     response_type: 'code',
-    scope: META_SCOPES.join(','),
+    scope: (process.env.META_PAGES_ONLY==='1'?META_SCOPES.slice(0,3):META_SCOPES).join(','),
     state,
   });
   return `https://www.facebook.com/${e.version}/dialog/oauth?${q}`;
@@ -124,7 +124,7 @@ export async function metaConnect(code: string): Promise<MetaConnection[]> {
   }
   const pages = await get(
     'Page lookup',
-    graph('/me/accounts?fields=id,name,access_token,picture{url},instagram_business_account{id,username,profile_picture_url}&limit=100'),
+    graph('/me/accounts?fields=id,name,access_token,picture{url}'+(process.env.META_PAGES_ONLY==='1'?'':',instagram_business_account{id,username,profile_picture_url}')+'&limit=100'),
     userToken
   );
   const out: MetaConnection[] = [];
@@ -134,7 +134,7 @@ export async function metaConnect(code: string): Promise<MetaConnection[]> {
       platform: 'facebook',
       result: { externalId: p.id, username: p.name || 'Facebook Page', page: p.name || null, avatarUrl: p.picture?.data?.url || null, accessToken: p.access_token, refreshToken: null, expiresAt: null },
     });
-    const ig = p.instagram_business_account;
+    const ig = process.env.META_PAGES_ONLY==='1'?null:p.instagram_business_account;
     if (ig?.id) {
       out.push({
         platform: 'instagram',

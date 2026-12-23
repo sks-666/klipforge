@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { isUnlimitedCreditsWorkspace } from '../lib/credits';
 import { requireAuth, requireRole } from '../middleware/auth';
+import { projectFiles, purgeProject } from '../services/project-purge';
 import { backfillEditorExports } from '../services/exports.service';
 import {
   CLIPS_STORAGE_DIR,
@@ -397,7 +398,7 @@ export async function projectRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string };
     const body = z
       .object({
-        name: z.string().min(1).optional(),
+        name: z.string().trim().min(1).optional(),
         folder_id: z.string().nullable().optional(),
       })
       .parse(req.body);
@@ -408,28 +409,6 @@ export async function projectRoutes(app: FastifyInstance) {
     });
     return { ok: true, count: updated.count };
   });
-
-  /** Every file on disk that belongs to a project (sources, analysis copies, clip renders, caches). */
-  const projectFiles = async (project: any): Promise<string[]> => {
-    const files = fs
-      .readdirSync(UPLOADS_STORAGE_DIR)
-      .filter((f) => f.startsWith(project.id))
-      .map((f) => path.join(UPLOADS_STORAGE_DIR, f));
-    const upload = localUploadPathForSource(project.source_url);
-    if (upload && !files.includes(upload)) {
-      // an uploaded source shared with another live project stays
-      const others = await prisma.project.findMany({ where: { workspace_id: project.workspace_id, deleted_at: null } });
-      const shared = others.some((o: any) => o.id !== project.id && localUploadPathForSource(o.source_url) === upload);
-      if (!shared) files.push(upload);
-    }
-    const clips = await prisma.clip.findMany({ where: { project_id: project.id } });
-    const clipIds = new Set(clips.map((c: any) => c.id));
-    for (const f of fs.readdirSync(CLIPS_STORAGE_DIR)) {
-      const id = f.split('.')[0];
-      if (clipIds.has(id)) files.push(path.join(CLIPS_STORAGE_DIR, f));
-    }
-    return files.filter((f) => fs.existsSync(f));
-  };
 
   app.get('/api/v1/projects/:id/storage', { preHandler: [requireAuth] }, async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -453,41 +432,21 @@ export async function projectRoutes(app: FastifyInstance) {
     if (isPipelineActive(id)) {
       return reply.status(409).send({ code: 4009, errMsg: 'This project is still processing — try again when it finishes' });
     }
-    // hide first so nothing serves or reprocesses it while files go
-    await prisma.project.updateMany({ where: { id }, data: { deleted_at: new Date() } });
-    const files = await projectFiles(project);
-    let bytes = 0;
-    for (const f of files) {
-      try {
-        bytes += fs.statSync(f).size;
-        fs.unlinkSync(f);
-      } catch (err) {
-        console.warn('Project purge notice:', f, (err as Error).message);
-      }
+    try {
+      return { code: 2000, ok: true, ...await purgeProject(project) };
+    } catch (error) {
+      req.log.error(error, 'Project cleanup failed');
+      return reply.code(500).send({ errMsg: 'Could not remove all project files. Retry permanent deletion.' });
     }
-    const clips = await prisma.clip.findMany({ where: { project_id: id } });
-    const finals = clips.length ? await prisma.finalVideo.findMany({}) : [];
-    const clipIds = new Set(clips.map((c: any) => c.id));
-    const assetIds = new Set<string>([
-      ...(project.source_asset_id ? [project.source_asset_id] : []),
-      ...finals.filter((fv: any) => clipIds.has(fv.clip_id)).map((fv: any) => fv.asset_id),
-    ]);
-    for (const clipId of clipIds) await prisma.finalVideo.deleteMany({ where: { clip_id: clipId } });
-    for (const assetId of assetIds) await prisma.asset.deleteMany({ where: { id: assetId } });
-    await prisma.clip.deleteMany({ where: { project_id: id } });
-    await prisma.transcript.deleteMany({ where: { project_id: id } });
-    await prisma.shareLink.deleteMany({ where: { project_id: id } });
-    await prisma.share.deleteMany({ where: { project_id: id } });
-    await prisma.project.deleteMany({ where: { id } });
-    return { code: 2000, ok: true, filesDeleted: files.length, bytesFreed: bytes };
   });
 
   // Update Clip (title, inline transcript edit -> marks stale, star, dislike, ready label)
-  app.patch('/api/v1/clips/:clipId', { preHandler: [requireRole('editor')] }, async (req) => {
+  app.patch('/api/v1/clips/:clipId', { preHandler: [requireRole('editor')] }, async (req,reply) => {
     const { clipId } = req.params as { clipId: string };
+    if(!await findOwnedClip(clipId,req.user.workspaceId))return reply.code(404).send({errMsg:"Video unavailable"});
     const body = z
       .object({
-        title: z.string().optional(),
+        title: z.string().trim().min(1).optional(),
         transcript_text: z.string().optional(),
         starred: z.boolean().optional(),
         disliked: z.boolean().optional(),

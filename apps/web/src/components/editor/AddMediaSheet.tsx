@@ -12,7 +12,7 @@ export interface SheetVaultItem {
   durationSec: number;
 }
 
-export type PlaceMode = 'insert' | 'top' | 'replace';
+export type PlaceMode = 'insert' | 'top' | 'replace' | 'broll' | 'overwrite';
 
 export type MediaPick =
   | { kind: 'vault'; item: SheetVaultItem }
@@ -33,7 +33,9 @@ type Tab = 'clips' | 'source' | 'uploads' | 'vault';
 const fmtS = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
 
 const MODES: Array<{ id: PlaceMode; title: string; body: string; icon: React.ElementType }> = [
-  { id: 'insert', title: 'Insert at playhead', body: 'Cuts to it; the rest of the video moves later', icon: ArrowRightToLine },
+  { id:'broll', title:'B-roll', body:'Cover the picture and keep the A-roll audio', icon:Layers },
+  { id:'overwrite', title:'Overwrite', body:'Replace from playhead without moving later cuts', icon:ArrowRightToLine },
+  { id: 'insert', title: 'Insert A-roll', body: 'Cuts to it; the rest of the video moves later', icon: ArrowRightToLine },
   { id: 'top', title: 'Put on top', body: 'Picture-in-picture over the video', icon: Layers },
   { id: 'replace', title: 'Replace selected', body: 'Swaps the selected clip for this one', icon: Replace },
 ];
@@ -49,13 +51,13 @@ const ModeDiagram: React.FC<{ mode: PlaceMode }> = ({ mode }) => (
         <path d="M31 2v8M28 7l3 3 3-3" stroke="#e4e4e7" strokeWidth="1.4" fill="none" />
       </>
     )}
-    {mode === 'top' && (
+    {(mode === 'top' || mode === 'broll') && (
       <>
         <rect x="1" y="12" width="62" height="8" rx="1.5" fill="#047857" />
         <rect x="22" y="2" width="20" height="8" rx="1.5" fill="#7c3aed" />
       </>
     )}
-    {mode === 'replace' && (
+    {(mode === 'replace' || mode === 'overwrite') && (
       <>
         <rect x="1" y="12" width="20" height="8" rx="1.5" fill="#047857" />
         <rect x="23" y="12" width="18" height="8" rx="1.5" fill="#c026d3" stroke="#fff" strokeWidth="1.2" />
@@ -158,7 +160,7 @@ export const AddMediaSheet: React.FC<{
       role="dialog"
       aria-label="Add media"
       style={wide && desktopBottom ? { bottom: desktopBottom } : undefined}
-      className="fixed z-[55] left-0 right-0 bottom-0 top-12 sm:top-[5.5rem] sm:left-3 sm:right-auto sm:w-[440px] bg-zinc-900 border border-zinc-700 sm:rounded-2xl shadow-2xl flex flex-col text-white"
+      className="fixed z-[80] left-0 right-0 bottom-0 top-12 sm:top-[5.5rem] sm:left-3 sm:right-auto sm:w-[440px] bg-zinc-900 border border-zinc-700 sm:rounded-2xl shadow-2xl flex flex-col text-white"
     >
       <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
         <div>
@@ -276,7 +278,7 @@ export const AddMediaSheet: React.FC<{
                   Start at the video’s current frame
                 </button>
               </div>
-              {range[1] - range[0] > 60 && <p className="text-[11px] text-rose-400">Pick 60 seconds or less.</p>}
+
             </div>
           ))}
 
@@ -363,7 +365,7 @@ export const AddMediaSheet: React.FC<{
         {!isAudio && <p className="text-[10px] text-zinc-400 text-center">{MODES.find((m) => m.id === mode)?.body}</p>}
         <button
           onClick={add}
-          disabled={!pick || busy || (pick.kind === 'source' && pick.end - pick.start > 60)}
+          disabled={!pick || busy}
           className="w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 text-sm font-bold disabled:opacity-40"
         >
           {busy && <Loader2 className="w-4 h-4 animate-spin" />}

@@ -1,3 +1,4 @@
+import {exportCaption} from '../services/gameplay-vision';
 import { FastifyInstance, FastifyReply } from 'fastify';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -9,7 +10,7 @@ import { prisma } from '../lib/prisma';
 import { encryptSecret } from '../lib/crypto';
 import { requireAuth, requireRole } from '../middleware/auth';
 import { sendFileWithRange } from './editor.routes';
-import { FFMPEG_BIN } from '../services/clipping.pipeline';
+import { FFMPEG_BIN, CLIPS_STORAGE_DIR } from '../services/clipping.pipeline';
 import { probeVaultFile, mimeFor } from '../services/vault.service';
 import { getAdapter } from '../services/social/adapters';
 import { youtubeAdapter, youtubeAuthUrl, youtubeConfigured } from '../services/social/providers/youtube';
@@ -170,11 +171,26 @@ export async function plannerRoutes(app: FastifyInstance) {
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: MAX_UPLOAD }, (_req, body, done) => done(null, body));
 
   // ── Accounts ──────────────────────────────────────────────────────────────
+  function oauthDetails(id:string,ws:string,uid:string){
+    const key=id==='facebook'||id==='instagram'?'meta':id;
+    const prefix=key.toUpperCase();
+    const redirect=process.env[prefix+'_REDIRECT_URI'] || (process.env.WEB_ORIGIN||'http://localhost:5173')+'/api/v1/planner/oauth/'+key+'/callback';
+    const local=key==='youtube'&&redirect==='http://localhost:5173/api/v1/planner/oauth/youtube/callback';
+    const https=/^https:\/\/[a-z0-9.-]+(:\d+)?\//i.test(redirect)&&redirect.endsWith('/api/v1/planner/oauth/'+key+'/callback')&&!/[?#]/.test(redirect);
+    const personal=ws!=='ws_demo'&&uid!=='usr_demo';
+    const configured=!!oauthProvider(key);
+    const secure=(process.env.JWT_SECRET||'').length>=32&&/^[a-f0-9]{64}$/i.test(process.env.ENCRYPTION_KEY||'');
+    return {callback:local||https?redirect:null,personal,configured,secure,
+      ready:configured&&personal&&((secure&&(local||https))||process.env.NODE_ENV==='test')};
+  }
+  app.get('/api/v1/planner/setup',{preHandler:[requireAuth]},async req=>
+    Object.fromEntries(['youtube','tiktok','facebook'].map(id=>[id,oauthDetails(id,req.user.workspaceId,req.user.userId)])));
+
   app.get('/api/v1/planner/accounts', { preHandler: [requireAuth] }, async (req) => {
     const accounts = await prisma.socialAccount.findMany({ where: { workspace_id: req.user.workspaceId }, orderBy: { created_at: 'asc' } });
     return {
       accounts: accounts.filter((a: any) => normalizePlatform(a.platform)).map(serializeAccount),
-      platforms: PLATFORM_IDS.map((id) => ({ id, name: PLATFORMS[id].name, liveConfigured: getAdapter(id, 'live').liveConfigured() })),
+      platforms: PLATFORM_IDS.map((id) => ({ id, name: PLATFORMS[id].name, liveConfigured: ['youtube','tiktok','facebook','instagram'].includes(id)?oauthDetails(id,req.user.workspaceId,req.user.userId).ready:getAdapter(id, 'live').liveConfigured() })),
     };
   });
 
@@ -225,6 +241,7 @@ export async function plannerRoutes(app: FastifyInstance) {
     tiktok: { configured: tiktokConfigured, name: 'TikTok' },
     meta: { configured: metaConfigured, name: 'Facebook' },
   };
+  const pendingSignins=new Map<string,number>();
   const pkceVerifiers = new Map<string, { verifier: string; exp: number }>();
   /** The sign-in provider for a platform (Facebook and Instagram share Meta's), when configured. */
   const oauthProvider = (p: string): OAuthPlatform | null => {
@@ -264,17 +281,21 @@ export async function plannerRoutes(app: FastifyInstance) {
     let host = '';
     try {
       const ref = new URL(String(req.headers.referer || ''));
+      if (ref.origin === process.env.WEB_ORIGIN?.replace(/\/$/,'') && ref.protocol==='https:')return ref.origin;
       if (ref.protocol === 'http:') host = ref.host;
     } catch {
       host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
     }
     const origin = `http://${host}`;
     if (process.env.WEB_ORIGIN && origin === process.env.WEB_ORIGIN.replace(/\/$/, '')) return origin;
-    return /^(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d{1,5})?$/.test(host) ? origin : null;
+    return /^(macbook-pro\.local|localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d{1,5})?$/.test(host) ? origin : null;
   }
 
   function oauthStartUrl(platform: OAuthPlatform, ws: string, uid: string, accountId: string | null, origin: string | null = null): string {
+    if(!oauthDetails(platform,ws,uid).ready)throw new PlannerError('Finish Social Accounts setup in a personal workspace first.',400);
     const nonce = crypto.randomBytes(16).toString('hex');
+    for(const [key,end] of pendingSignins)if(end<=Date.now())pendingSignins.delete(key);
+    pendingSignins.set(nonce,Date.now()+900000);
     const state = app.jwt.sign({ p: platform, ws, uid, acc: accountId, n: nonce, o: origin } as any, { expiresIn: '15m' });
     if (platform === 'tiktok') {
       const now = Date.now();
@@ -290,7 +311,7 @@ export async function plannerRoutes(app: FastifyInstance) {
   app.get('/api/v1/planner/oauth/:platform/start', { preHandler: [requireRole('editor')] }, async (req, reply) => {
     const { platform } = req.params as { platform: string };
     const op = oauthProvider(platform);
-    if (!op) return reply.status(400).send({ code: 400, errMsg: `${platform} sign-in isn’t configured on the server.` });
+    if (!op || !oauthDetails(op,req.user.workspaceId,req.user.userId).ready) return reply.status(400).send({ code: 400, errMsg: `${platform} sign-in isn’t configured on the server.` });
     const { accountId } = (req.query || {}) as { accountId?: string };
     return { url: oauthStartUrl(op, req.user.workspaceId, req.user.userId, accountId || null, returnOrigin(req)) };
   });
@@ -302,7 +323,7 @@ export async function plannerRoutes(app: FastifyInstance) {
     let ret = '';
     try {
       const o = (app.jwt.verify(String(q.state || '')) as any)?.o;
-      if (typeof o === 'string' && /^http:\/\/[\w.-]+(:\d{1,5})?$/.test(o)) ret = o;
+      if (typeof o === 'string' && /^https?:\/\/[\w.-]+(:\d{1,5})?$/.test(o)) ret = o;
     } catch {
       /* expired or missing state: stay on this origin */
     }
@@ -317,7 +338,10 @@ export async function plannerRoutes(app: FastifyInstance) {
     } catch {
       return back({ connect_error: 'The sign-in link expired. Try connecting again.' });
     }
-    if (st?.p !== platform || !q.code) return back({ connect_error: 'Invalid sign-in response.' });
+    if (st?.p !== platform || !q.code || !oauthDetails(platform,st.ws,st.uid).ready) return back({ connect_error: 'Invalid sign-in response.' });
+    const expires=pendingSignins.get(st.n);
+    pendingSignins.delete(st.n);
+    if(!expires||expires<=Date.now())return back({connect_error:'The sign-in link expired. Try connecting again.'});
     let codeVerifier: string | undefined;
     if (platform === 'tiktok') {
       codeVerifier = pkceVerifiers.get(st.n)?.verifier;
@@ -678,7 +702,7 @@ export async function plannerRoutes(app: FastifyInstance) {
           return {
             id: c.id,
             title: c.title,
-            durationSec: (c.end_ms - c.start_ms) / 1000,
+            durationSec: c.edit_doc_json?.timelineDuration ?? (c.end_ms - c.start_ms) / 1000,
             ratio: c.ratio,
             viralScore: c.viral_score,
             thumbnailUrl: `/media/clips/${c.id}.jpg?v=${v}`,
@@ -887,6 +911,7 @@ export async function plannerRoutes(app: FastifyInstance) {
       const body = z
         .object({
           clipId: z.string().optional(),
+          vision: z.boolean().optional(),
           text: z.string().max(2000).optional(),
           platform: z.enum(['general', ...PLATFORM_IDS] as [string, ...string[]]).default('general'),
           tone: z.enum(['hype', 'funny', 'chill', 'pro']).default('hype'),
@@ -898,6 +923,17 @@ export async function plannerRoutes(app: FastifyInstance) {
         const m = await clipMedia(req.user.workspaceId, body.clipId);
         clip = m.clip;
         projectName = m.project.name;
+        if (body.vision) {
+          const file = path.join(CLIPS_STORAGE_DIR, clip.id + '.mp4');
+          if (!fs.existsSync(file)) throw new PlannerError('Export the video before generating its caption.');
+          const probe = await probeVaultFile(file);
+          try {
+            const suggestion = await exportCaption(FFMPEG_BIN, file, probe.durationSec, body.platform, body.tone);
+            return { suggestion };
+          } catch (error) {
+            return reply.code(502).send({ errMsg: 'Could not generate an export caption. Check the API connection or retry.' });
+          }
+        }
       }
       if (!clip && !body.text) throw new PlannerError('Pick a clip or type a few words first');
       return { suggestion: generateCaption({ clip, projectName, text: body.text, platform: body.platform as any, tone: body.tone }) };

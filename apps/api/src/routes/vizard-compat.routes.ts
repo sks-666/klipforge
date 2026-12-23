@@ -3,17 +3,23 @@ import { prisma } from '../lib/prisma';
 import { requireAuth } from '../middleware/auth';
 import { execFile } from 'child_process';
 import { syncProjectFolder } from '../services/project-folder';
+import { listSavedLiveClips } from '../services/live-clips';
 
 /**
  * Mirrors observed internal web-app endpoints from Section 6.8
  * and global search for ⌘K Command Palette.
  */
 export async function vizardCompatRoutes(app: FastifyInstance) {
-  app.post('/api/v1/vizard-video/list', { preHandler: [requireAuth] }, async (req) => {
+  app.post<{ Body: { showAll?: boolean } }>('/api/v1/vizard-video/list', { preHandler: [requireAuth] }, async (req) => {
+    const liveClips = await listSavedLiveClips(req.user.workspaceId);
     const projects = await prisma.project.findMany({
-      where: { workspace_id: req.user.workspaceId, deleted_at: null },
+      where: {
+        workspace_id: req.user.workspaceId,
+        deleted_at: null,
+        id: { notIn: liveClips.map(clip => clip.projectId) },
+      },
       orderBy: { updated_at: 'desc' },
-      take: 30,
+      take: req.body?.showAll === true ? undefined : 30,
     });
     // Each project gets a folder gathering its downloaded video + generated clips.
     const list = await Promise.all(
@@ -77,11 +83,13 @@ export async function vizardCompatRoutes(app: FastifyInstance) {
     const q = ((req.query as { q?: string }).q || '').trim();
     if (!q) return { projects: [], folders: [], clips: [] };
 
+    const liveClips = await listSavedLiveClips(req.user.workspaceId);
     const [projects, folders, clips] = await Promise.all([
       prisma.project.findMany({
         where: {
           workspace_id: req.user.workspaceId,
           deleted_at: null,
+          id: { notIn: liveClips.map(clip => clip.projectId) },
           name: { contains: q, mode: 'insensitive' },
         },
         take: 5,

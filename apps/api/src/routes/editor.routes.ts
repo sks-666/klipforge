@@ -1,3 +1,6 @@
+import {automaticMeme} from '../services/auto-meme';
+import {gameMeme, memeOptions} from '../services/game-memes';
+import { liveRoutes } from "./live.routes";
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -28,6 +31,7 @@ import {
   memeItFightTimeline,
   renderTimeline,
   timelineDuration,
+  segmentDuration,
   timelineSchema,
 } from '../services/timeline.service';
 import {
@@ -53,7 +57,7 @@ const MAX_UPLOAD = 300 * 1024 * 1024;
 // ---- helpers ------------------------------------------------------------------------------------
 async function findOwnedClip(clipId: string, workspaceId: string) {
   const clip = await prisma.clip.findFirst({ where: { id: clipId }, include: { project: true } });
-  if (!clip || !clip.project || clip.project.workspace_id !== workspaceId) return null;
+  if (!clip || !clip.project || clip.project.workspace_id !== workspaceId || clip.project.deleted_at) return null;
   return clip;
 }
 
@@ -370,13 +374,13 @@ function queueExport(clip: any, tl: Timeline, workspaceId: string): ExportJob {
       const current = await prisma.clip.findFirst({ where: { id: clip.id } });
       const updated = await prisma.clip.update({
         where: { id: clip.id },
-        data: { stale: false, edit_doc_json: { ...((current?.edit_doc_json || {}) as any), timelineDuration: durationSec } },
+        data: { stale: false, ratio: ({'0.5625':'9:16','1':'1:1','0.8':'4:5'} as Record<string,string>)[String(tl.width/tl.height)] || (tl.width/tl.height>2?'2.39:1':'16:9'), edit_doc_json: { ...((current?.edit_doc_json || {}) as any), timelineDuration: durationSec } },
       });
       // Record it so the video appears in the Exported tab.
       await recordClipExport({
         clipId: clip.id,
         workspaceId,
-        res: '1080p',
+        res: Math.max(tl.width,tl.height)>=3840?'4k':Math.max(tl.width,tl.height)===1280?'720p':'1080p',
         durationMs: Math.round(durationSec * 1000),
       }).catch((e) => console.error('Failed to record export:', e?.message));
       job.status = 'done';
@@ -392,7 +396,20 @@ function queueExport(clip: any, tl: Timeline, workspaceId: string): ExportJob {
 }
 
 /** Fresh auto-edit of a goal or gunfight clip from its generated (unedited) state. */
-async function memeItFor(clip: any, workspaceId: string): Promise<Timeline | { error: string } | null> {
+async function memeItFor(clip: any, workspaceId: string, options?: z.infer<typeof memeOptions>): Promise<Timeline | { error: string } | null> {
+  if (options?.format === 'auto') {
+    try {
+      const source = await resolveClipSource(clip);
+      if (!source) return { error: 'The original recording is unavailable.' };
+      return await automaticMeme(clip, source, workspaceId, FFMPEG_BIN);
+    } catch (error) {
+      console.error('Meme analysis failed', error);
+      return { error: 'Could not analyze this recording. Try another clip or use a manual format.' };
+    }
+  }
+  if (options && options.format !== 'classic') {
+    return gameMeme(clip.start_ms / 1000, clip.end_ms / 1000, options);
+  }
   const doc = (clip.edit_doc_json || {}) as any;
   const vault = readVault(workspaceId);
   const findAsset = (name: string) => {
@@ -423,11 +440,154 @@ async function memeItFor(clip: any, workspaceId: string): Promise<Timeline | { e
 }
 
 export async function editorRoutes(app: FastifyInstance) {
+  liveRoutes(app, undefined, undefined, clipId => {
+    const jobId = activeJobByClip.get(clipId);
+    const status = jobId ? jobs.get(jobId)?.status : undefined;
+    return clipSourceJobs.has(clipId) || status === 'queued' || status === 'rendering';
+  });
   app.addContentTypeParser(
     'application/octet-stream',
     { parseAs: 'buffer', bodyLimit: MAX_UPLOAD },
     (_req, body, done) => done(null, body)
   );
+
+  // Camera frames are staged in an editor-owned directory, never at a client-provided path.
+  const rawFolder=(ws:string,id:string)=>path.join(vaultDir(ws),'raw-imports',id);
+  app.post('/api/v1/clips/:clipId/detect-banner',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const clip=await findOwnedClip((req.params as {clipId:string}).clipId,req.user.workspaceId);
+    if(!clip||clip.project.deleted_at)return reply.code(404).send({errMsg:'Clip unavailable'});
+    const src=await resolveClipSource(clip);
+    if(!src)return reply.code(409).send({errMsg:'Wait for source video to load.'});
+    const start=Math.max(0,clip.start_ms/1000-src.offset);
+    const length=Math.min(12,(clip.end_ms-clip.start_ms)/1000,src.durationSec-start);
+    if(length<.5)return {repair:null};
+    try{
+      const {stdout}=await execFileAsync(process.env.KLIPFORGE_RAW_PYTHON||'/usr/bin/python3',
+        [path.resolve(__dirname,'../../scripts/detect_banner.py'),src.path,FFMPEG_BIN,String(start),String(length)],{timeout:60000});
+      return {repair:JSON.parse(stdout)};
+    }catch{return reply.code(500).send({errMsg:'Could not scan the video for a banner.'});}
+  });
+
+  const repairJobs=new Map<string,{id:string;status:string;itemId?:string;error?:string}>();
+  app.post('/api/v1/clips/:clipId/ai-repair',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const ws=req.user.workspaceId;
+    const clip=await findOwnedClip((req.params as {clipId:string}).clipId,ws);
+    if(!clip||clip.project.deleted_at)return reply.code(404).send({errMsg:'Clip unavailable'});
+    const range=z.object({start:z.number().nonnegative().finite(),end:z.number().positive().finite()})
+      .refine(v=>v.end>v.start).safeParse(req.body);
+    if(!range.success)return reply.code(400).send({errMsg:'Invalid source range'});
+    const src=await resolveClipSource(clip);
+    if(!src)return reply.code(409).send({errMsg:'Wait for the original video to load.'});
+    const start=range.data.start-src.offset,end=range.data.end-src.offset;
+    if(start<-.001||end>src.durationSec+.1)return reply.code(400).send({errMsg:'The original is missing part of this edit.'});
+    const fileInfo=fs.statSync(src.path);
+    const hash=crypto.createHash('sha256').update(JSON.stringify(['lama-3',clip.id,fileInfo.size,fileInfo.mtimeMs,start,end])).digest('hex');
+    const tag='repair-'+hash;
+    const cached=readVault(ws).find(x=>x.tags?.includes(tag));
+    if(cached)return {status:'done',item:withUrl(ws)(cached)};
+    const current=repairJobs.get(ws);
+    if(current?.status==='running'){
+      if(current.id===hash)return current;
+      return reply.code(409).send({errMsg:'Another repair is running in this workspace.'});
+    }
+    const job={id:hash,status:'running'} as {id:string;status:string;itemId?:string;error?:string};
+    repairJobs.set(ws,job);
+    const python=process.env.KLIPFORGE_RAW_PYTHON||'/usr/bin/python3';
+    const run=async()=>{
+      const file=path.join(vaultDir(ws),'.repair-'+crypto.randomBytes(12).toString('hex')+'.mp4');
+      try{
+        const scan=await execFileAsync(python,[path.resolve(__dirname,'../../scripts/detect_banner.py'),src.path,FFMPEG_BIN,
+          String(Math.max(0,clip.start_ms/1000-src.offset)),String(Math.min(12,(clip.end_ms-clip.start_ms)/1000))],{timeout:90000});
+        const region=JSON.parse(scan.stdout);
+        if(!region){job.status='failed';job.error='No fixed banner detected. Your edit is unchanged.';return;}
+        await execFileAsync(python,[path.resolve(__dirname,'../../scripts/ai_banner.py'),src.path,FFMPEG_BIN,FFPROBE_BIN,
+          String(Math.max(0,start)),String(end-start),JSON.stringify(region),file],{timeout:Math.min(2147483647,600000+Math.ceil(end-start)*120000)});
+        const item=await addVaultFile({workspaceId:ws,data:file,filename:'repair.mp4',name:'AI repair · '+clip.title,category:'Clips',tags:[tag,'ai repair']});
+        job.itemId=item.id;job.status='done';
+      }catch(e:any){
+        console.error('AI repair failed',String(e.stderr||e.message).slice(-500));
+        job.status='failed';job.error='AI repair could not finish. Check the local LaMa installation and disk space.';
+      }finally{fs.rmSync(file,{force:true});}
+    };
+    void run();
+    return reply.code(202).send(job);
+  });
+  app.get('/api/v1/ai-repair/:id',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const ws=req.user.workspaceId,job=repairJobs.get(ws);
+    if(!job||job.id!==(req.params as {id:string}).id)return reply.code(404).send({errMsg:'Please start AI repair again.'});
+    const item=job.itemId&&readVault(ws).find(v=>v.id===job.itemId);
+    return {...job,item:item?withUrl(ws)(item):undefined};
+  });
+  const tracking = new Set<string>();
+  app.post('/api/v1/vault/:id/track', {preHandler:[requireRole('editor')]}, async(req,reply)=>{
+    const input=z.object({
+      start:z.number().finite().nonnegative(), fps:z.number().int().min(24).max(60),
+      frames:z.number().int().min(0).max(600),
+      reverse:z.boolean().optional(),
+      adaptive:z.boolean().optional(),hidden:z.boolean().optional(),
+      identity:z.object({
+        start:z.number().finite().nonnegative(),
+        points:z.array(z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])).min(3).max(128)
+      }).optional(),
+      tap:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]).optional(),
+      points:z.array(z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])).min(3).max(128).optional()
+    }).refine(d=>Boolean(d.tap)!==Boolean(d.points) && (d.tap||d.frames>0) &&
+      (!d.adaptive || (d.frames<=96 && (d.tap ? !d.identity : d.identity?.points.length===d.points?.length))) &&
+      (!d.reverse || (d.frames<=96 && d.start*d.fps+.01>=d.frames))).safeParse(req.body);
+    if(!input.success) return reply.code(400).send({errMsg:'Check the outline and frame range.'});
+    const ws=req.user.workspaceId;
+    const {id}=req.params as {id:string};
+    const asset=vaultMediaRefs(ws,[id])[id];
+    if(!asset || asset.kind!=='video') return reply.code(404).send({errMsg:'Video unavailable.'});
+    if(tracking.has(ws)) return reply.code(409).send({errMsg:'Another track is running. Try again shortly.'});
+    const scale=Math.min(1,720/Math.max(asset.width,asset.height));
+    const size=[asset.width,asset.height].map(n=>Math.max(2,Math.round(n*scale)));
+    const opts={...input.data,size,stride:Math.max(2,Math.round(input.data.fps/10))};
+    tracking.add(ws);
+    try {
+      const result=await execFileAsync(process.env.KLIPFORGE_RAW_PYTHON||'/usr/bin/python3',
+        [path.resolve(__dirname,'../../scripts/track.py'),asset.path,FFMPEG_BIN,JSON.stringify(opts)],
+        {timeout:120000,maxBuffer:2*1024*1024});
+      return {keys:JSON.parse(result.stdout)};
+    } catch {
+      return reply.code(500).send({errMsg:input.data.tap
+        ? 'Subject detection failed. Check the video and the local MobileSAM installation.'
+        : 'Tracking failed. Check OpenCV and the source video.'});
+    } finally {tracking.delete(ws);}
+  });
+
+  app.post('/api/v1/vault/raw/start',{preHandler:[requireRole('editor')]},async(req)=>{
+    const id=crypto.randomBytes(16).toString('hex');
+    fs.mkdirSync(rawFolder(req.user.workspaceId,id),{recursive:true});return {id};
+  });
+  app.post('/api/v1/vault/raw/:id/frame/:index',{preHandler:[requireRole('editor')],bodyLimit:MAX_UPLOAD},async(req,reply)=>{
+    const parsed=z.object({id:z.string().regex(/^[a-f0-9]{32}$/),index:z.string().regex(/^\d{1,8}$/)}).safeParse(req.params);
+    if(!parsed.success||!Buffer.isBuffer(req.body))return reply.code(400).send({errMsg:'Invalid frame'});
+    const dir=rawFolder(req.user.workspaceId,parsed.data.id);
+    fs.writeFileSync(path.join(dir,parsed.data.index.padStart(8,'0')+'.dng'),req.body,{flag:'wx'});
+    return {ok:true};
+  });
+  app.post('/api/v1/vault/raw/:id/develop',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const {id}=req.params as {id:string};
+    const result=z.object({name:z.string().max(80),fps:z.number().int().min(1).max(60),ev:z.number().min(-5).max(5),
+      wb:z.enum(['auto','camera','daylight']),half:z.boolean(),recovery:z.boolean(),
+      red:z.number().min(0.25).max(4),green:z.number().min(0.25).max(4),blue:z.number().min(0.25).max(4)}).safeParse(req.body);
+    if(!result.success||!/^[a-f0-9]{32}$/.test(id))return reply.code(400).send({errMsg:'Check RAW settings'});
+    const ws=req.user.workspaceId,dir=rawFolder(ws,id);
+    if(!fs.existsSync(dir))return reply.code(404).send({errMsg:'Import expired'});
+    const jobDir=dir+'-running';
+    fs.renameSync(dir,jobDir);
+    try{
+      await execFileAsync(process.env.KLIPFORGE_RAW_PYTHON||'/usr/bin/python3',[path.resolve(__dirname,'../../scripts/develop_raw.py'),jobDir,JSON.stringify(result.data),FFMPEG_BIN],{timeout:7200000});
+      const item=await addVaultFile({workspaceId:ws,data:path.join(jobDir,'edit.mp4'),filename:'raw.mp4',name:result.data.name,category:'Clips',tags:['raw','developed']});
+      const master=item.id+'.master.mov';
+      fs.renameSync(path.join(jobDir,'master.mov'),path.join(vaultDir(ws),master));
+      return {item:withUrl(ws)(updateVaultItem(ws,item.id,{master})!)};
+    }catch(e:any){
+      console.error('RAW development:',String(e.stderr||e.message).slice(-350));
+      return reply.code(422).send({errMsg:'Could not develop RAW. Use matching LibRaw-compatible frames and check free space.'});
+    }finally{fs.rmSync(jobDir,{recursive:true,force:true});}
+  });
 
   // ---- media --------------------------------------------------------------------------------
   app.get('/media/vault/:ws/:file', async (req, reply) => {
@@ -546,18 +706,18 @@ export async function editorRoutes(app: FastifyInstance) {
     const lo = Math.max(src.offset, Math.min(body.data.start, body.data.end));
     const hi = Math.min(src.offset + src.durationSec, Math.max(body.data.start, body.data.end));
     if (hi - lo < 0.3) return reply.status(400).send({ code: 4002, errMsg: 'Pick at least 0.3 s of the original video' });
-    if (hi - lo > 60) return reply.status(400).send({ code: 4002, errMsg: 'Pick 60 seconds or less' });
+
     const tmp = path.join(CLIPS_STORAGE_DIR, `import_${crypto.randomBytes(5).toString('hex')}.mp4`);
     try {
       await execFileAsync(
         FFMPEG_BIN,
         ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (lo - src.offset).toFixed(3), '-i', src.path, '-t', (hi - lo).toFixed(3),
           '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', tmp],
-        { timeout: 300000 }
+        { timeout: Math.min(2147483647,Math.max(300000,(hi-lo)*10000)) }
       );
       const item = await addVaultFile({
         workspaceId: req.user.workspaceId,
-        data: fs.readFileSync(tmp),
+        data: tmp,
         filename: 'source.mp4',
         name: `Original ${fmtSrc(lo)}–${fmtSrc(hi)}`,
         category: 'Clips',
@@ -579,7 +739,7 @@ export async function editorRoutes(app: FastifyInstance) {
         category: z.enum(VAULT_CATEGORIES).optional(),
         tags: z.array(z.string().max(30)).max(12).optional(),
         hotkey: z.number().int().min(1).max(9).nullable().optional(),
-        favorite: z.boolean().optional(),
+        favorite: z.boolean().optional(), bin:z.string().trim().max(40).optional(),
       })
       .safeParse(req.body);
     if (!body.success) return reply.status(400).send({ code: 4002, errMsg: body.error.issues[0]?.message });
@@ -613,6 +773,72 @@ export async function editorRoutes(app: FastifyInstance) {
   );
 
   // ---- timeline -----------------------------------------------------------------------------
+  // Match short-time energy envelopes in a bounded window around the source cut.
+  app.post('/api/v1/clips/:clipId/sync',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const clip=await findOwnedClip((req.params as any).clipId,req.user.workspaceId);
+    const body=z.object({assetId:z.string().min(1).max(60),start:z.number().min(0).max(36000)}).safeParse(req.body);
+    if(!clip||!body.success) return reply.code(400).send({errMsg:'Select a camera or audio track'});
+    const id=body.data.assetId;
+    const src=await resolveClipSource(clip);
+    const ref=vaultMediaRefs(req.user.workspaceId,[id])[id];
+    if(!src?.hasAudio || !ref?.hasAudio) return reply.code(409).send({errMsg:'Both recordings need audio'});
+    const envelope=async(file:string,start:number)=>{
+      const {stdout}=await execFileAsync(FFMPEG_BIN,['-v','error','-ss',String(start),'-i',file,'-t','60','-vn','-ac','1','-ar','4000','-f','s16le','-'],{encoding:'buffer',maxBuffer:600000,timeout:45000});
+      const out=[];
+      for(let i=0;i+160<=stdout.length;i+=160){
+        let power=0;
+        for(let j=i;j<i+160;j+=2)power+=stdout.readInt16LE(j)**2;
+        out.push(Math.log(1+power));
+      }
+      return out;
+    };
+    const [x,y]=await Promise.all([envelope(src.path,Math.max(0,body.data.start-src.offset)),envelope(ref.path,0)]);
+    let best=0,lag=0;
+    for(let d=-1000;d<=1000;d++){
+      const begin=Math.max(0,-d),end=Math.min(x.length,y.length-d),n=end-begin;
+      if(n<150||n<Math.min(x.length,y.length)*0.5)continue;
+      let a=0,b=0,c=0,e=0,f=0;
+      for(let i=begin;i<end;i++){ const u=x[i],v=y[i+d]; a+=u;b+=v;c+=u*u;e+=v*v;f+=u*v; }
+      const score=(n*f-a*b)/Math.sqrt((n*c-a*a)*(n*e-b*b));
+      if(score>best){best=score;lag=d;}
+    }
+    if(best<0.42)return reply.code(409).send({errMsg:'No clear waveform match. Set the offset manually.'});
+    return {offset:lag/50,score:best};
+  });
+
+  // Preview-only media. Cache by source identity, outside public clip storage.
+  const proxies = new Map<string,Promise<void>>();
+  app.post('/api/v1/clips/:clipId/proxy', { preHandler:[requireRole('editor')] }, async (req,reply)=>{
+    const {clipId}=req.params as {clipId:string};
+    const clip=await findOwnedClip(clipId,req.user.workspaceId);
+    if(!clip || clip.project.deleted_at) return reply.code(404).send({errMsg:'Clip unavailable'});
+    const src=await resolveClipSource(clip);
+    if(!src) return reply.code(409).send({errMsg:'Wait for the original to be ready.'});
+    const dir=path.resolve(CLIPS_STORAGE_DIR,'../editor-cache');
+    fs.mkdirSync(dir,{recursive:true});
+    const stamp=fs.statSync(src.path);
+    const key=crypto.createHash('sha256').update([src.path,stamp.mtimeMs,stamp.size].join(':')).digest('hex');
+    const file=path.join(dir,key+'.mp4');
+    if(!fs.existsSync(file)){
+      if(!proxies.has(key)){
+        const temp=file+'.part.mp4';
+        const job=execFileAsync(FFMPEG_BIN,['-v','error','-y','-i',src.path,'-map','0:v:0','-map','0:a:0?',
+          '-vf','scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30',
+          '-c:v','libx264','-preset','veryfast','-crf','26','-g','15','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-movflags','+faststart',temp],
+          {timeout:900000}).then(()=>fs.renameSync(temp,file)).finally(()=>{proxies.delete(key);fs.rmSync(temp,{force:true});});
+        proxies.set(key,job);
+      }
+      try { await proxies.get(key); } catch { return reply.code(500).send({errMsg:'Preview transcode failed. Original retained.'}); }
+    }
+    return reply.send({url:'/media/editor-proxy/'+key+'.mp4'});
+  });
+  app.get('/media/editor-proxy/:file',async(req,reply)=>{
+    const {file}=req.params as {file:string};
+    const full=path.resolve(CLIPS_STORAGE_DIR,'../editor-cache',file);
+    if(!/^[a-f0-9]{64}\.mp4$/.test(file)||!fs.existsSync(full)) return reply.code(404).send();
+    return sendFileWithRange(req,reply,full,'video/mp4');
+  });
+
   app.get('/api/v1/clips/:clipId/timeline', { preHandler: [requireAuth] }, async (req, reply) => {
     const { clipId } = req.params as { clipId: string };
     const clip = await findOwnedClip(clipId, req.user.workspaceId);
@@ -641,7 +867,7 @@ export async function editorRoutes(app: FastifyInstance) {
     };
   });
 
-  app.put('/api/v1/clips/:clipId/timeline', { preHandler: [requireRole('editor')] }, async (req, reply) => {
+  app.put('/api/v1/clips/:clipId/timeline', { bodyLimit: 8*1024*1024, preHandler: [requireRole('editor')] }, async (req, reply) => {
     const { clipId } = req.params as { clipId: string };
     const clip = await findOwnedClip(clipId, req.user.workspaceId);
     if (!clip) return reply.status(404).send({ code: 4004, errMsg: 'Clip not found' });
@@ -660,9 +886,6 @@ export async function editorRoutes(app: FastifyInstance) {
       ...tl.audio.map((a) => a.assetId),
     ].find((id) => !vault.has(id));
     if (missing) return reply.status(400).send({ code: 4002, errMsg: `Unknown vault asset ${missing}` });
-    if (timelineDuration(tl) > 180) {
-      return reply.status(400).send({ code: 4002, errMsg: 'Timelines are limited to 3 minutes' });
-    }
     await prisma.clip.update({
       where: { id: clip.id },
       data: {
@@ -718,8 +941,10 @@ export async function editorRoutes(app: FastifyInstance) {
     const { clipId } = req.params as { clipId: string };
     const clip = await findOwnedClip(clipId, req.user.workspaceId);
     if (!clip) return reply.status(404).send({ code: 4004, errMsg: 'Clip not found' });
-    await ensureStarterPack(req.user.workspaceId);
-    const tl = await memeItFor(clip, req.user.workspaceId);
+    const settings = memeOptions.optional().safeParse(req.body);
+    if (!settings.success) return reply.code(400).send({ errMsg: 'Check the format and caption settings.' });
+    if (!settings.data || ['classic', 'auto'].includes(settings.data.format)) await ensureStarterPack(req.user.workspaceId);
+    const tl = await memeItFor(clip, req.user.workspaceId, settings.data);
     if (!tl) return reply.status(400).send({ code: 4002, errMsg: 'Meme it works on goal and gunfight clips' });
     if ('error' in tl) return reply.status(502).send({ code: 5002, errMsg: tl.error });
     return { timeline: tl, durationSec: timelineDuration(tl) };
@@ -732,14 +957,16 @@ export async function editorRoutes(app: FastifyInstance) {
       where: { id: projectId, workspace_id: req.user.workspaceId, deleted_at: null },
     });
     if (!project) return reply.status(404).send({ code: 4004, errMsg: 'Project not found' });
-    await ensureStarterPack(req.user.workspaceId);
+    const settings = memeOptions.optional().safeParse(req.body);
+    if (!settings.success) return reply.code(400).send({ errMsg: 'Check the format and caption settings.' });
+    if (!settings.data || ['classic', 'auto'].includes(settings.data.format)) await ensureStarterPack(req.user.workspaceId);
     const clips = await prisma.clip.findMany({ where: { project_id: projectId }, include: { project: true } });
     const queued: Array<{ clipId: string; jobId: string }> = [];
     const failures: string[] = [];
     for (const clip of [...clips].sort((a: any, b: any) => a.start_ms - b.start_ms)) {
       const running = activeJobByClip.get(clip.id);
       if (running && ['queued', 'rendering'].includes(jobs.get(running)?.status || '')) continue;
-      const tl = await memeItFor(clip, req.user.workspaceId);
+      const tl = await memeItFor(clip, req.user.workspaceId, settings.data);
       if (!tl) continue;
       if ('error' in tl) {
         failures.push(tl.error);
@@ -778,6 +1005,82 @@ export async function editorRoutes(app: FastifyInstance) {
     if (!clip) return reply.status(404).send({ code: 4004, errMsg: 'Clip not found' });
     clipSourceFailures.delete(clip.id);
     return clipSourceStatus(clip);
+  });
+
+  const compoundFile=(ws:string,id:string)=>path.join(vaultDir(ws),'sequences',id+'.json');
+  app.get('/api/v1/clips/:clipId/compound/:id',{preHandler:[requireAuth]},async(req,reply)=>{
+    const {clipId,id}=req.params as {clipId:string;id:string};
+    const file=compoundFile(req.user.workspaceId,id);
+    if(!/^va_[a-f0-9]+$/.test(id)||!fs.existsSync(file))return reply.code(404).send({errMsg:'This snapshot has no saved edit document.'});
+    const doc=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(doc.clipId!==clipId)return reply.code(409).send({errMsg:'Open this sequence inside its original clip.'});
+    return {timeline:doc.timeline};
+  });
+  app.post('/api/v1/clips/:clipId/delivery/:format',{preHandler:[requireRole('editor')]},async(req,reply)=>{
+    const {clipId,format}=req.params as {clipId:string;format:string};
+    const kind=z.enum(['hevc','mkv','prores','dnxhr','a1','fx','compound','aaf','exchange']).safeParse(format);
+    if(!kind.success) return reply.code(400).send({errMsg:'Unsupported format'});
+    const clip=await findOwnedClip(clipId,req.user.workspaceId);
+    if(!clip||clip.project.deleted_at) return reply.code(404).send({errMsg:'Clip unavailable'});
+    const raw=kind.data==='compound' && (req.body as any)?.timeline || (clip.edit_doc_json as any).timeline;
+    const parsed=timelineSchema.safeParse(raw);
+    if(!parsed.success)return reply.code(400).send({errMsg:parsed.error.issues[0].message});
+    const tl=parsed.data as Timeline;
+    const delivery=kind.data;
+    const ext={exchange:'zip',aaf:'aaf',compound:'mp4',hevc:'mp4',mkv:'mkv',prores:'mov',dnxhr:'mov',a1:'wav',fx:'wav'}[delivery];
+    const dir=path.resolve(CLIPS_STORAGE_DIR,'../editor-cache');
+    fs.mkdirSync(dir,{recursive:true});
+    const file=path.join(dir,crypto.randomBytes(16).toString('hex')+'.'+ext);
+    const run=exportChain.then(async()=>{
+      const src=await resolveClipSource(clip);
+      const ids=[...tl.base,...tl.audio,...tl.overlays].map(x=>x.assetId).filter(Boolean) as string[];
+      if(delivery==='exchange'){
+        const master=file+'.mov', manifest=file+'.json';
+        const timeline=shiftForSource(tl,src?.offset||0);
+        const assets=vaultMediaRefs(req.user.workspaceId,ids);
+        const usesSource=tl.base.some(s=>s.kind==='source'||(s.kind==='freeze'&&s.freezeOf!=='asset'));
+        try{
+          await renderTimeline({timeline,assets,source:src,outPath:master,delivery:'prores'});
+          fs.writeFileSync(manifest,JSON.stringify({
+            timeline,durations:timeline.base.map(segmentDuration),
+            assets:usesSource&&src?{...assets,source:{path:src.path,hasAudio:src.hasAudio}}:assets
+          }));
+          await execFileAsync(process.env.KLIPFORGE_RAW_PYTHON||'/usr/bin/python3',
+            [path.resolve(__dirname,'../../scripts/exchange.py'),manifest,master,file],{timeout:1800000});
+        }catch(e){fs.rmSync(file,{force:true});throw e;}
+        finally{for(const name of [master,manifest])fs.rmSync(name,{force:true});}
+        return;
+      }
+      if(delivery==='aaf'){
+        const stems=[file+'.base.wav',file+'.effects.wav'];
+        try{
+          for(const [i,stem] of (['a1','fx'] as const).entries()){
+            await renderTimeline({timeline:shiftForSource({...tl,mix:undefined},src?.offset||0),
+              assets:vaultMediaRefs(req.user.workspaceId,ids),source:src,outPath:stems[i],delivery:stem});
+          }
+          await execFileAsync(PYTHON_BIN,[path.resolve(__dirname,'../../scripts/audio_aaf.py'),file,...stems],{timeout:120000});
+        }catch(e){fs.rmSync(file,{force:true});throw e;}
+        finally{for(const name of stems)fs.rmSync(name,{force:true});}
+        return;
+      }
+      await renderTimeline({timeline:shiftForSource({...tl,mix:ext==='wav'?undefined:tl.mix},src?.offset||0),
+        assets:vaultMediaRefs(req.user.workspaceId,ids),source:src,outPath:file,delivery:delivery==='compound'?undefined:delivery});
+    });
+    exportChain=run.catch(()=>{});
+    try{await run;}catch(e:any){console.error('Delivery failed',String(e.stderr||e.message).slice(-400));return reply.code(500).send({errMsg:'Could not encode this format. Check the source and encoder.'});}
+    if(delivery==='compound'){
+      try{
+
+        const item=await addVaultFile({workspaceId:req.user.workspaceId,data:file,filename:'compound.mp4',category:'Clips',name:'Compound · '+clip.title,tags:['compound']});
+        const sidecar=compoundFile(req.user.workspaceId,item.id);
+        fs.mkdirSync(path.dirname(sidecar),{recursive:true});
+        fs.writeFileSync(sidecar,JSON.stringify({clipId:clip.id,timeline:tl}));
+        return {item:withUrl(req.user.workspaceId)(item)};
+      }finally{fs.rmSync(file,{force:true});}
+    }
+    const stream=fs.createReadStream(file);
+    stream.on('close',()=>fs.rmSync(file,{force:true}));
+    return reply.type('application/octet-stream').header('Content-Length',fs.statSync(file).size).send(stream);
   });
 
   app.post('/api/v1/clips/:clipId/timeline/export', { preHandler: [requireRole('editor')] }, async (req, reply) => {

@@ -62,7 +62,7 @@ describe('Phase 15: Facebook + Instagram publishing through Meta (Graph API mock
 
   it('callback saves the Page and its linked Instagram account, encrypted, and reconnecting reuses them', async () => {
     const start = await app.inject({ method: 'POST', url: '/api/v1/planner/accounts/connect', payload: { platform: 'facebook', mode: 'live' }, headers: { authorization: `Bearer ${token}` } });
-    const state = new URL(start.json().redirect).searchParams.get('state')!;
+    let state = new URL(start.json().redirect).searchParams.get('state')!;
     global.fetch = vi.fn(async (url: any) => {
       const u = String(url);
       if (u.includes('/oauth/access_token') && u.includes('fb_exchange_token')) return json({ access_token: 'LONG_USER' });
@@ -76,6 +76,12 @@ describe('Phase 15: Facebook + Instagram publishing through Meta (Graph API mock
     }) as any;
 
     for (let round = 0; round < 2; round++) {
+      if(round===1){
+        const replay=await app.inject({method:'GET',url:'/api/v1/planner/oauth/meta/callback?code=abc&state='+encodeURIComponent(state)});
+        expect(replay.headers.location).toContain('connect_error');
+        const fresh=await app.inject({method:'POST',url:'/api/v1/planner/accounts/connect',payload:{platform:'facebook',mode:'live'},headers:{authorization:'Bearer '+token}});
+        state=new URL(fresh.json().redirect).searchParams.get('state')!;
+      }
       const cb = await app.inject({ method: 'GET', url: `/api/v1/planner/oauth/meta/callback?code=abc&state=${encodeURIComponent(state)}` });
       expect(cb.statusCode).toBe(302);
       expect(cb.headers.location).toContain('connected=meta');
@@ -97,7 +103,7 @@ describe('Phase 15: Facebook + Instagram publishing through Meta (Graph API mock
 
   it('reports a clear error when no Page was shared', async () => {
     const start = await app.inject({ method: 'POST', url: '/api/v1/planner/accounts/connect', payload: { platform: 'instagram', mode: 'live' }, headers: { authorization: `Bearer ${token}` } });
-    const state = new URL(start.json().redirect).searchParams.get('state')!;
+    let state = new URL(start.json().redirect).searchParams.get('state')!;
     global.fetch = vi.fn(async (url: any) => (String(url).includes('/me/accounts') ? json({ data: [] }) : json({ access_token: 'U' }))) as any;
     const cb = await app.inject({ method: 'GET', url: `/api/v1/planner/oauth/meta/callback?code=abc&state=${encodeURIComponent(state)}` });
     expect(new URL(`http://x${cb.headers.location}`).searchParams.get('connect_error')).toMatch(/No Facebook Page was shared/);

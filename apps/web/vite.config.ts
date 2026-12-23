@@ -14,6 +14,7 @@ export default defineConfig({
     proxy: apiProxy,
   },
   preview: {
+    allowedHosts: ['macbook-pro.local', 'MacBook-Pro.local'],
     proxy: apiProxy,
   },
 });

@@ -1,5 +1,7 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MemePicker } from './MemePicker';
+import { TitleEdit } from './TitleEdit';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowLeftToLine, ArrowRightToLine, ChevronDown, Copy, Crosshair, Gauge, Magnet, MoreHorizontal, Plus, Replace, SquareSplitHorizontal, Download, Loader2, MousePointer2, Pause, Play, Redo2, Scissors, Snowflake, Star, Trash2, Undo2, Upload, Wand2, ZoomIn, } from 'lucide-react';
 import { apiFetch, API_BASE } from '../lib/api';
@@ -24,11 +26,20 @@ const TRANSITION_SPAN = [0.12, 0.28];
 // =============================================================================================
 // Pure timeline helpers
 // =============================================================================================
-const PW = 540; // preview canvas size (half of 1080x1920)
-const PH = 960;
+const frames = [
+    ['9:16', 1080, 1920], ['16:9', 1920, 1080], ['1:1', 1080, 1080], ['4:5', 1080, 1350], ['2.39:1', 1920, 804],
+    ['9:16', 720, 1280], ['16:9', 1280, 720], ['16:9 UHD', 3840, 2160], ['9:16 UHD', 2160, 3840]
+];
+const timecode = (time, fps) => {
+    const n = Math.round(time * fps);
+    return [Math.floor(n / (fps * 3600)), Math.floor(n / (fps * 60)) % 60, Math.floor(n / fps) % 60, n % fps]
+        .map(v => String(v).padStart(2, '0')).join(':');
+};
+const neutral = { exposure: 0, contrast: 1, warmth: 0, saturation: 1, hue: 0 };
+const picture = (t) => JSON.stringify([t.width, t.height, t.fps, t.base.map(({ audioCut, muted, preservePitch, ...v }) => v), t.overlays, t.camera, t.captions, t.canvas]);
 const uid = (p) => `${p}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const segDur = (s) => (s.kind === 'freeze' ? Math.max(0.1, s.freezeDur || 1) : Math.max(0.05, (s.srcOut - s.srcIn) / s.speed));
+const segDur = (s) => (s.kind === 'freeze' ? Math.max(0.1, s.freezeDur || 1) : Math.max(0.05, 2 * (s.srcOut - s.srcIn) / (s.speed + (s.endSpeed ?? s.speed))));
 const totalDur = (tl) => tl.base.reduce((a, s) => a + segDur(s), 0);
 const fmt = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`;
 const dbToGain = (db) => Math.pow(10, db / 20);
@@ -43,7 +54,8 @@ function locate(tl, T) {
     }
     return { i: 0, seg: tl.base[0], start: 0, local: 0 };
 }
-const mediaTime = (seg, local) => (seg.kind === 'freeze' ? seg.srcIn : seg.srcIn + local * seg.speed);
+const rateAt = (s, t) => s.speed + ((s.endSpeed ?? s.speed) - s.speed) * clamp(t / segDur(s), 0, 1);
+const mediaTime = (s, t) => s.kind === 'freeze' ? s.srcIn : s.srcIn + t * (s.speed + rateAt(s, t)) / 2;
 function lerpKeys(keys, t, fields) {
     const k = [...keys].sort((a, b) => a.t - b.t);
     if (t <= k[0].t)
@@ -61,6 +73,256 @@ function lerpKeys(keys, t, fields) {
         }
     }
     return k[k.length - 1];
+}
+function pathAt(o, t) {
+    const keys = o.roto?.keys;
+    if (!keys?.length)
+        return [];
+    const next = keys.findIndex(k => k.t >= t - 1e-7);
+    if (next >= 0 && Math.abs(keys[next].t - t) < 1e-7)
+        return keys[next].hidden ? [] : keys[next].points;
+    if (next <= 0) {
+        const key = keys[next === 0 ? 0 : keys.length - 1];
+        return key.hidden ? [] : key.points;
+    }
+    const a = keys[next - 1], b = keys[next], u = (t - a.t) / Math.max(1e-9, b.t - a.t);
+    if (a.hidden)
+        return [];
+    if (b.hidden)
+        return a.points;
+    return a.points.map(([x, y], i) => [x + u * (b.points[i][0] - x), y + u * (b.points[i][1] - y)]);
+}
+// Sample a closed cardinal spline in normalized image space, matching roto.py.
+function outline(points, smooth) {
+    if (!smooth || points.length < 3)
+        return points;
+    const n = points.length, result = [];
+    points.forEach((p, i) => {
+        const prev = points[(i + n - 1) % n], q = points[(i + 1) % n], next = points[(i + 2) % n];
+        for (let j = 0; j < 16; j++) {
+            const u = j / 16, v = 1 - u;
+            const axis = (k) => v * v * (1 + 2 * u) * p[k] + u * u * (1 + 2 * v) * q[k] +
+                smooth * u * v * (v * (q[k] - prev[k]) - u * (next[k] - p[k])) / 2;
+            result.push([axis(0), axis(1)]);
+        }
+    });
+    return result;
+}
+function TapTracker({ o, item, fps, at, close, apply }) {
+    const video = useRef(null);
+    const request = useRef(null);
+    const duration = Math.max(.01, item.durationSec);
+    const offset = o.assetIn % duration;
+    const last = Math.max(0, Math.ceil(Math.min(o.end - o.start, duration - offset) * fps - 1e-6) - 1);
+    const [frame, setFrame] = useState(clamp(Math.round((at - o.start) * fps), 0, last));
+    const [mask, setMask] = useState(null);
+    const [tap, setTap] = useState(null);
+    const [ready, setReady] = useState(false);
+    const [playing, setPlaying] = useState(false);
+    const [message, setMessage] = useState('Tap a person or object in the video. Tracking starts immediately.');
+    useEffect(() => () => request.current?.abort(), []);
+    const seek = (index) => {
+        const el = video.current;
+        if (!el)
+            return;
+        el.pause();
+        el.currentTime = offset + index / fps;
+        setFrame(index);
+    };
+    useEffect(() => {
+        if (!playing || !video.current)
+            return;
+        const el = video.current;
+        let raf = 0;
+        const tick = () => {
+            const index = Math.floor((el.currentTime - offset) * fps);
+            setFrame(clamp(index, 0, last));
+            if (index >= last)
+                el.pause();
+            else
+                raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(raf);
+    }, [playing, fps, last, offset]);
+    const detect = async (e) => {
+        const el = video.current;
+        if (!el || el.seeking || !ready || request.current || !e.isPrimary || e.button !== 0)
+            return;
+        el.pause();
+        const origin = clamp(Math.round((el.currentTime - offset) * fps), 0, last);
+        seek(origin);
+        const rect = e.currentTarget.getBoundingClientRect();
+        const point = [clamp((e.clientX - rect.left) / rect.width, 0, 1), clamp((e.clientY - rect.top) / rect.height, 0, 1)];
+        const controller = new AbortController();
+        request.current = controller;
+        setMask(null);
+        setTap(point);
+        setMessage('Finding subject on your Mac…');
+        const run = async (index, frames, reverse, prompt) => {
+            const result = await apiFetch('/api/v1/vault/' + encodeURIComponent(item.id) + '/track', {
+                method: 'POST', signal: controller.signal,
+                body: JSON.stringify({ adaptive: true, start: offset + index / fps, fps, frames, reverse, ...prompt })
+            });
+            return result.keys;
+        };
+        try {
+            const first = await run(origin, 0, false, { tap: point });
+            if (!first.length) {
+                setMessage('No clear subject here. Tap closer to the center or choose another frame.');
+                return;
+            }
+            const seed = first[0].points;
+            const keys = [{ t: origin / fps, points: seed }];
+            const snapshot = () => ({ keys: [...keys].sort((a, b) => a.t - b.t), smooth: 0, invert: false, feather: 0 });
+            const identity = { start: offset + origin / fps, points: seed };
+            const spacing = Math.max(1, Math.ceil((last + 1) / 1800));
+            let scanned = 1;
+            for (const direction of [1, -1]) {
+                let index = origin, points = seed, hidden = false;
+                const target = direction === 1 ? last : 0;
+                while (index !== target) {
+                    setMask(snapshot());
+                    setMessage((hidden ? 'Searching for the subject' : 'Tracking ' + (direction === 1 ? 'forward' : 'backward')) +
+                        ' · ' + scanned + ' of ' + (last + 1) + ' frames');
+                    const count = Math.min(Math.abs(target - index), 96);
+                    const batch = await run(index, count, direction === -1, { points, hidden, identity });
+                    if (!batch.length)
+                        throw new Error('No frames available. Check the source video.');
+                    const final = batch[batch.length - 1];
+                    for (const [i, k] of batch.entries()) {
+                        const pos = index + direction * k.frame;
+                        const changed = !!k.hidden !== hidden || (i + 1 < batch.length && !!batch[i + 1].hidden !== !!k.hidden);
+                        if (changed || pos === target || (!k.hidden && Math.abs(pos / fps - keys[keys.length - 1].t) * fps >= spacing))
+                            keys.push({ t: pos / fps, points: k.points, hidden: k.hidden });
+                        hidden = !!k.hidden;
+                    }
+                    points = final.points;
+                    scanned += final.frame;
+                    index += direction * final.frame;
+                    if (final.frame < count)
+                        break;
+                }
+            }
+            const result = snapshot();
+            if (result.keys.length > 2000)
+                throw new Error('Too many changes. Split the overlay and track each section.');
+            let missing = 0, returns = 0, seen = false;
+            result.keys.forEach((key, i) => {
+                if (key.hidden)
+                    missing += Math.round((result.keys[i + 1]?.t ?? (last + 1) / fps) * fps) - Math.round(key.t * fps);
+                else {
+                    if (seen && result.keys[i - 1]?.hidden)
+                        returns++;
+                    seen = true;
+                }
+            });
+            if (missing >= last && last > 0)
+                throw new Error('No reliable motion match. Tap a clearer frame.');
+            setMask(result);
+            setMessage('Tracked ' + (last + 1 - missing) + ' of ' + (last + 1) + ' frames. ' +
+                (missing ? 'Mask hidden on ' + missing + ' frames. ' : '') + (returns ? 'Found again ' + returns + (returns === 1 ? ' time.' : ' times.') : ''));
+            seek(0);
+            el.play().catch(() => setPlaying(false));
+        }
+        catch (err) {
+            if (!controller.signal.aborted) {
+                setMask(null);
+                setMessage(err.message || 'Tracking failed. Try another frame.');
+            }
+        }
+        finally {
+            request.current = null;
+            if (!controller.signal.aborted)
+                setTap(null);
+        }
+    };
+    const path = mask ? pathAt({ ...o, roto: mask }, frame / fps) : [];
+    return _jsxs("div", { role: "dialog", "aria-modal": "true", "aria-label": "Tap to track", className: "fixed inset-0 z-[100] bg-zinc-950 flex flex-col p-3 gap-3 text-sm overflow-auto", children: [_jsxs("header", { className: "flex items-center justify-between gap-2", children: [_jsx("button", { onClick: close, className: "p-2", children: "Cancel" }), _jsx("strong", { children: "Tap to track" }), _jsx("button", { disabled: !!tap || !mask, className: "rounded-lg bg-violet-600 disabled:opacity-40 px-3 py-2", onClick: () => mask && apply(mask), children: "Apply mask" })] }), _jsx("div", { className: "flex-1 min-h-[140px] [container-type:size] flex items-center justify-center", children: _jsxs("div", { className: "relative", style: { width: 'min(100cqw,' + (100 * item.width / item.height) + 'cqh)', aspectRatio: item.width + '/' + item.height }, children: [_jsx("video", { muted: true, playsInline: true, preload: "auto", className: "w-full h-full", ref: video, src: API_BASE + item.url, onLoadedMetadata: () => seek(frame), onLoadedData: () => setReady(true), onPlay: () => setPlaying(true), onPause: () => setPlaying(false), onError: () => setMessage('This video could not be opened. Check the source file.') }), _jsxs("svg", { "aria-label": "Select tracking subject", className: "absolute inset-0 w-full h-full touch-none cursor-crosshair", onPointerDown: detect, children: [_jsx("svg", { width: "100%", height: "100%", viewBox: "0 0 1 1", preserveAspectRatio: "none", children: path.length > 0 && _jsx("polygon", { points: path.map(p => p.join(',')).join(' '), stroke: "#58fdd4", vectorEffect: "non-scaling-stroke", strokeWidth: "2", fill: "#58fdd433" }) }), tap && _jsx("circle", { cx: tap[0] * 100 + '%', cy: tap[1] * 100 + '%', r: "10", fill: "#1116", stroke: "white", strokeWidth: "2" })] })] }) }), mask && !tap && _jsxs("div", { className: "flex gap-2 items-center justify-center flex-wrap text-xs", children: [_jsx("span", { className: path.length ? 'text-teal-200' : 'text-amber-200', children: path.length ? 'Subject visible' : 'Subject missing · mask hidden' }), mask.keys.filter((k, i) => i > 0 && !k.hidden && mask.keys[i - 1].hidden).slice(0, 8).map(k => _jsxs("button", { className: "bg-zinc-800 rounded px-2 py-1", onClick: () => seek(Math.round(k.t * fps)), children: ["Review return \u00B7 ", timecode(k.t, fps)] }, k.t))] }), _jsxs("p", { role: "status", className: "flex items-center gap-2 justify-center text-center text-teal-200", children: [tap && _jsx(Loader2, { className: "animate-spin shrink-0 w-4 h-4" }), message] }), _jsxs("fieldset", { disabled: !!tap || !ready, className: "mx-auto w-full max-w-3xl min-w-0 flex gap-3 items-center pb-3", children: [_jsx("button", { className: "rounded bg-zinc-800 px-3 py-2", onClick: () => {
+                            if (playing)
+                                video.current?.pause();
+                            else {
+                                if (frame >= last)
+                                    seek(0);
+                                video.current?.play().catch(() => setPlaying(false));
+                            }
+                        }, children: playing ? 'Pause' : 'Play' }), _jsx("input", { "aria-label": "Tracking frame", type: "range", min: 0, max: last, step: 1, value: frame, className: "flex-1 min-w-0", onChange: e => seek(Number(e.target.value)) }), _jsx("span", { className: "text-xs tabular-nums", children: timecode(frame / fps, fps) })] })] });
+}
+function Trace({ o, item, fps, at, close, apply }) {
+    const [t, setTime] = useState(clamp(at - o.start, 0, o.end - o.start));
+    const [keys, setKeys] = useState(o.roto?.keys || []);
+    const [invert, setInvert] = useState(o.roto?.invert || false);
+    const [feather, setFeather] = useState(o.roto?.feather || 0);
+    const [smooth, setSmooth] = useState(o.roto?.smooth ?? 0);
+    const [tracking, setTracking] = useState(false);
+    const [status, setStatus] = useState('');
+    const [before, setBefore] = useState(null);
+    const [draft, setDraft] = useState([]);
+    const video = useRef(null), drag = useRef(-1);
+    const end = Math.max(0, o.end - o.start - 1 / fps);
+    const points = keys.length ? pathAt({ ...o, roto: { keys, invert, feather } }, t) : draft;
+    const track = async () => {
+        const start = (o.assetIn + t) % Math.max(.01, item.durationSec);
+        const boundary = keys.find(k => k.t > t + .5 / fps)?.t;
+        const frames = Math.min(600, Math.round((end - t) * fps), Math.ceil((item.durationSec - start) * fps) - 1, boundary === undefined ? Infinity : Math.ceil((boundary - t) * fps - .45) - 1);
+        if (frames < 1) {
+            setStatus('Move to an earlier frame or continue from the next key.');
+            return;
+        }
+        setTracking(true);
+        setStatus('Following subject…');
+        try {
+            const data = await apiFetch('/api/v1/vault/' + encodeURIComponent(item.id) + '/track', {
+                method: 'POST', body: JSON.stringify({ start, fps, frames, points })
+            });
+            const added = data.keys.map((k) => ({ t: t + k.frame / fps, points: k.points }));
+            if (!added.length) {
+                setStatus('No motion match. Include more visible detail inside the outline.');
+                return;
+            }
+            const merged = [...keys.filter(k => Math.abs(k.t - t) > .45 / fps), { t, points }, ...added].sort((a, b) => a.t - b.t);
+            if (merged.length > 2000) {
+                setStatus('Mask is full. Split this overlay before tracking more frames.');
+                return;
+            }
+            setBefore({ keys, t });
+            setKeys(merged);
+            setTime(added[added.length - 1].t);
+            const count = data.keys[data.keys.length - 1].frame;
+            setStatus('Tracked ' + count + ' frames. ' + (count < frames ? 'Lost subject. Adjust and continue.' : 'Review or keep tracking.'));
+        }
+        catch (e) {
+            setStatus(e.message);
+        }
+        finally {
+            setTracking(false);
+        }
+    };
+    const seekVideo = () => { if (video.current)
+        video.current.currentTime = (o.assetIn + t) % Math.max(0.01, item.durationSec); };
+    useEffect(seekVideo, [t]);
+    const put = (p, hidden = false) => setKeys(ks => [...ks.filter(k => Math.abs(k.t - t) > 0.45 / fps), { t, points: p, hidden }].sort((a, b) => a.t - b.t));
+    const coords = (e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
+    };
+    return _jsxs("div", { role: "dialog", "aria-label": "Rotoscope", className: "fixed inset-0 z-[100] bg-zinc-950 flex flex-col gap-3 p-4 text-xs overflow-auto", children: [_jsxs("div", { className: "flex gap-2 justify-between items-center", children: [_jsxs("strong", { children: ["Rotoscope \u00B7 ", timecode(t, fps), " \u00B7 ", keys.length, " ", keys.length === 1 ? "key" : "keys"] }), _jsx("button", { onClick: close, children: "Cancel" }), _jsx("button", { className: "px-4 py-2 bg-violet-700 rounded", disabled: !keys.length || tracking, onClick: () => apply({ keys, invert, feather, smooth }), children: "Apply mask" })] }), _jsx("p", { children: keys.length ? 'Move to a new frame and drag a point to keyframe the outline.' : 'Tap around the subject, then close the path. Drag points to adjust.' }), _jsx("div", { className: "flex-1 min-h-[150px] [container-type:size] flex items-center justify-center", children: _jsxs("div", { className: "relative", style: { width: 'min(100cqw,' + (100 * item.width / item.height) + 'cqh)', aspectRatio: item.width + '/' + item.height }, children: [item.kind === 'video' ? _jsx("video", { ref: video, muted: true, playsInline: true, onLoadedMetadata: seekVideo, className: "w-full h-full", src: API_BASE + item.url }) : _jsx("img", { className: "w-full h-full", src: API_BASE + item.url }), _jsxs("svg", { className: "absolute inset-0 w-full h-full touch-none", onPointerDown: e => {
+                                if (tracking)
+                                    return;
+                                const index = e.target.getAttribute('data-index');
+                                if (index !== null) {
+                                    drag.current = Number(index);
+                                    e.currentTarget.setPointerCapture(e.pointerId);
+                                }
+                                else if (!keys.length && draft.length < 128)
+                                    setDraft([...draft, coords(e)]);
+                            }, onPointerMove: e => { if (drag.current < 0)
+                                return; const next = points.slice(); next[drag.current] = coords(e); if (keys.length)
+                                put(next);
+                            else
+                                setDraft(next); }, onLostPointerCapture: () => drag.current = -1, onPointerUp: () => drag.current = -1, children: [_jsx("svg", { width: "100%", height: "100%", viewBox: "0 0 1 1", preserveAspectRatio: "none", pointerEvents: "none", children: _jsx("polygon", { points: outline(points, smooth).map(p => p.join(',')).join(' '), stroke: "#58fdd4", vectorEffect: "non-scaling-stroke", strokeWidth: "2", fill: "#58fdd433" }) }), points.map(([x, y], i) => _jsx("circle", { "data-index": i, cx: x * 100 + '%', cy: y * 100 + '%', r: 6, stroke: "#111", fill: "white" }, i))] })] }) }), _jsx("p", { role: "status", className: "text-center text-teal-200", children: status }), _jsxs("fieldset", { disabled: tracking, className: "flex flex-col gap-3 min-w-0", children: [_jsxs("div", { className: "flex gap-3 items-center justify-center flex-wrap", children: [_jsxs("label", { children: [_jsx("input", { type: "checkbox", checked: smooth > 0, onChange: e => setSmooth(e.target.checked ? 1 : 0) }), " Spline"] }), smooth > 0 && _jsxs("label", { children: ["Curve ", _jsx("input", { "aria-label": "Curve", type: "range", min: 0.05, max: 1, step: 0.05, value: smooth, onChange: e => setSmooth(Number(e.target.value)) })] }), keys.length > 0 && points.length > 0 && item.kind === 'video' && _jsx("button", { className: "bg-teal-700 p-2 rounded", onClick: track, children: "Track forward" }), before && _jsx("button", { onClick: () => { setKeys(before.keys); setTime(before.t); setBefore(null); setStatus(''); }, children: "Undo track" }), !keys.length ? _jsxs(_Fragment, { children: [_jsx("button", { onClick: () => setDraft(draft.slice(0, -1)), children: "Undo point" }), _jsx("button", { className: "bg-violet-700 p-2 rounded", disabled: draft.length < 3, onClick: () => put(draft), children: "Close path" })] }) :
+                                _jsxs(_Fragment, { children: [points.length ? _jsxs(_Fragment, { children: [_jsx("button", { onClick: () => put(points), children: "Add key" }), _jsx("button", { onClick: () => put(points, true), children: "Hide mask" })] }) :
+                                            _jsx("button", { onClick: () => put(keys.reduce((a, b) => Math.abs(a.t - t) < Math.abs(b.t - t) ? a : b).points), children: "Restore mask" }), _jsx("button", { onClick: () => setKeys(keys.filter(k => Math.abs(k.t - t) > 0.45 / fps)), children: "Delete key" })] }), _jsxs("label", { children: [_jsx("input", { type: "checkbox", checked: invert, onChange: e => setInvert(e.target.checked) }), " Invert"] }), _jsxs("label", { children: ["Export feather ", _jsx("input", { type: "range", min: 0, max: 0.05, step: 0.001, value: feather, onChange: e => setFeather(Number(e.target.value)) })] })] }), _jsxs("div", { className: "flex gap-3", children: [_jsx("button", { onClick: () => setTime(Math.max(0, t - 1 / fps)), children: "\u22121f" }), _jsx("input", { "aria-label": "Mask time", className: "flex-1", type: "range", min: 0, max: end, step: 1 / fps, value: t, onChange: e => setTime(Number(e.target.value)) }), _jsx("button", { onClick: () => setTime(Math.min(end, t + 1 / fps)), children: "+1f" })] }), _jsx("div", { className: "flex gap-2 overflow-x-auto", children: keys.map(k => _jsxs("button", { className: "shrink-0 p-1", onClick: () => setTime(k.t), children: [k.hidden ? 'Hidden · ' : '', timecode(k.t, fps)] }, k.t)) })] })] });
 }
 const kfAt = (o, T) => lerpKeys(o.keyframes, T - o.start, ['x', 'y', 'scale', 'rotation', 'opacity']);
 function cameraAt(cam, T) {
@@ -90,12 +352,12 @@ function splitBase(tl, T) {
     let b;
     if (s.kind === 'freeze') {
         a = { ...s, freezeDur: loc.local };
-        b = { ...s, id: uid('seg'), freezeDur: d - loc.local, transitionIn: undefined };
+        b = { ...s, id: uid('seg'), freezeDur: d - loc.local, audioCut: undefined, transitionIn: undefined };
     }
     else {
-        const mid = s.srcIn + loc.local * s.speed;
-        a = { ...s, srcOut: mid };
-        b = { ...s, id: uid('seg'), srcIn: mid, transitionIn: undefined };
+        const mid = mediaTime(s, loc.local), rate = rateAt(s, loc.local);
+        a = { ...s, srcOut: mid, endSpeed: s.endSpeed ? rate : undefined };
+        b = { ...s, speed: rate, id: uid('seg'), srcIn: mid, audioCut: undefined, transitionIn: undefined };
     }
     const base = [...tl.base];
     base.splice(loc.i, 1, a, b);
@@ -390,11 +652,60 @@ const Slider = ({ label, value, min, max, step, onChange, onEnd, fmtv }) => (_js
 // =============================================================================================
 // Page
 // =============================================================================================
+function Scope({ canvas, time, color }) {
+    const [mode, setMode] = useState('Off');
+    const ref = useRef(null);
+    const tick = Math.floor(time * 8);
+    useEffect(() => {
+        if (mode === 'Off' || !canvas.current || !ref.current)
+            return;
+        const sample = document.createElement('canvas');
+        sample.width = 240;
+        sample.height = 132;
+        const src = sample.getContext('2d'), plot = ref.current.getContext('2d');
+        src.filter = `url(#kfGrade) saturate(${color.saturation}) hue-rotate(${color.hue}deg)`;
+        src.drawImage(canvas.current, 0, 0, 240, 132);
+        const data = src.getImageData(0, 0, 240, 132).data;
+        plot.clearRect(0, 0, 240, 128);
+        plot.fillStyle = '#ffffff22';
+        for (let i = 0; i <= 4; i++) {
+            plot.fillRect(0, i * 31.75, 240, 1);
+            plot.fillRect(i * 59.75, 0, 1, 128);
+        }
+        for (let k = 0; k < data.length; k += 4) {
+            const x = k / 4 % 240, r = data[k], g = data[k + 1], b = data[k + 2], y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            plot.fillStyle = '#afffeb44';
+            if (mode === 'Waveform')
+                plot.fillRect(x, 127 - y / 2, 1, 1);
+            if (mode === 'Vectorscope')
+                plot.fillRect(120 + (b - y) * 0.26, 64 - (r - y) * 0.29, 1, 1);
+            if (mode === 'RGB parade')
+                [r, g, b].forEach((c, i) => { plot.fillStyle = ['#ff606033', '#60ff6033', '#609cff33'][i]; plot.fillRect(i * 80 + x / 3, 127 - c / 2, 1, 1); });
+        }
+    }, [mode, tick, color, canvas]);
+    return _jsxs("div", { children: [_jsx("select", { "aria-label": "Color scopes", className: "w-full bg-zinc-800 p-1 rounded", value: mode, onChange: e => setMode(e.target.value), children: ['Off', 'Waveform', 'RGB parade', 'Vectorscope'].map(m => _jsxs("option", { value: m, children: ["Scopes \u00B7 ", m] }, m)) }), mode !== 'Off' && _jsx("canvas", { ref: ref, height: 128, width: 240, className: "bg-black w-full" })] });
+}
 export const NleEditorPage = ({ clipId }) => {
     const navigate = useNavigate();
     const [meta, setMeta] = useState(null);
     const [error, setError] = useState(null);
     const [tl, setTl] = useState(null);
+    const previewScale = Math.min(0.5, 960 / Math.max(tl?.width || 1080, tl?.height || 1920));
+    const PW = Math.round((tl?.width || 1080) * previewScale), PH = Math.round((tl?.height || 1920) * previewScale);
+    const [angleId, setAngleId] = useState('');
+    const [offset, setOffset] = useState(0);
+    const [delivery, setDelivery] = useState('hevc');
+    const [download, setDownload] = useState(null);
+    useEffect(() => () => { if (download)
+        URL.revokeObjectURL(download.url); }, [download]);
+    const [raw, setRaw] = useState({ red: 1, green: 1, blue: 1, wb: 'camera', ev: 0, half: false, recovery: true });
+    const [parents, setParents] = useState([]);
+    const [tracing, setTracing] = useState(false);
+    const [autoTrack, setAutoTrack] = useState(false);
+    const [proxy, setProxy] = useState('');
+    const [encoding, setEncoding] = useState(false);
+    const [safe, setSafe] = useState(false);
+    const bridge = useRef(null);
     const [past, setPast] = useState([]);
     const [future, setFuture] = useState([]);
     const [dirty, setDirty] = useState(false);
@@ -407,6 +718,7 @@ export const NleEditorPage = ({ clipId }) => {
     const [markOut, setMarkOut] = useState(null);
     const [sliceN, setSliceN] = useState(3);
     const [vault, setVault] = useState([]);
+    const [bin, setBin] = useState('');
     const [vaultCat, setVaultCat] = useState('All');
     const [vaultQ, setVaultQ] = useState('');
     const [vaultSel, setVaultSel] = useState(null);
@@ -477,6 +789,10 @@ export const NleEditorPage = ({ clipId }) => {
     const [addMenuFor, setAddMenuFor] = useState(null);
     /** phones: the vault/captions drawer and the inspector open as bottom sheets */
     const [phonePanel, setPhonePanel] = useState(null);
+    useEffect(() => {
+        if (addSheet)
+            setPhonePanel(null);
+    }, [addSheet]);
     const [job, setJob] = useState(null);
     const [busy, setBusy] = useState(null);
     const canvasRef = useRef(null);
@@ -552,6 +868,8 @@ export const NleEditorPage = ({ clipId }) => {
     }, [meta]);
     // ---- history -------------------------------------------------------------------------------
     const commit = useCallback((next) => {
+        if (tlRef.current?.stage === 'Picture lock' && picture(next) !== picture(tlRef.current))
+            return setToast('Switch to Fine cut before changing the picture');
         setPast((p) => [...p.slice(-80), tlRef.current]);
         setFuture([]);
         setTl(next);
@@ -559,6 +877,8 @@ export const NleEditorPage = ({ clipId }) => {
     }, []);
     const liveBase = useRef(null);
     const live = (next) => {
+        if (tlRef.current?.stage === 'Picture lock' && picture(next) !== picture(tlRef.current))
+            return;
         if (!liveBase.current)
             liveBase.current = tlRef.current;
         setTl(next);
@@ -639,6 +959,7 @@ export const NleEditorPage = ({ clipId }) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [tl?.audio.length, vault.length]);
     // ---- drawing ---------------------------------------------------------------------------------
+    const repairCanvas = useRef(null);
     const drawBase = (ctx, tlx, time) => {
         const loc = locate(tlx, time);
         const s = loc.seg;
@@ -647,8 +968,8 @@ export const NleEditorPage = ({ clipId }) => {
         ctx.fillRect(0, 0, PW, PH);
         if (!el)
             return;
-        const w = el.videoWidth || el.naturalWidth || 0;
-        const h = el.videoHeight || el.naturalHeight || 0;
+        let w = el.videoWidth || el.naturalWidth || 0;
+        let h = el.videoHeight || el.naturalHeight || 0;
         if (!w || !h)
             return;
         const cam = cameraAt(tlx.camera, time);
@@ -661,33 +982,98 @@ export const NleEditorPage = ({ clipId }) => {
             ctx.setTransform(cam.z, 0, 0, cam.z, -sx * cam.z, -sy * cam.z);
         }
         const c = tlx.canvas;
+        let left = 0, top = 0;
+        if (c.trim) {
+            const { edge, percent } = c.trim;
+            const horizontal = edge === 'left' || edge === 'right';
+            const cut = 2 * Math.ceil((horizontal ? w : h) * percent / 200);
+            if (horizontal)
+                w -= cut;
+            else
+                h -= cut;
+            if (edge === 'top')
+                top = cut;
+            if (edge === 'left')
+                left = cut;
+        }
+        let picture = el;
+        if (c.repair && el === sourceVideo.current) {
+            const temp = repairCanvas.current ?? (repairCanvas.current = document.createElement('canvas'));
+            if (temp.width !== w || temp.height !== h) {
+                temp.width = w;
+                temp.height = h;
+            }
+            const brush = temp.getContext('2d');
+            brush.drawImage(el, 0, 0, w, h);
+            const { x, y, width, height } = c.repair;
+            const l = Math.floor(x * w), t = Math.floor(y * h), bw = Math.ceil(width * w), bh = Math.ceil(height * h);
+            brush.save();
+            brush.beginPath();
+            brush.rect(l, t, bw, bh);
+            brush.clip();
+            brush.translate(0, 2 * (y < .5 ? t + bh : t));
+            brush.scale(1, -1);
+            brush.filter = 'blur(' + Math.max(1, 6 * w / 1280) + 'px)';
+            brush.drawImage(el, l, t < h / 2 ? t + bh : t - bh, bw, bh, l, t < h / 2 ? t + bh : t - bh, bw, bh);
+            brush.restore();
+            picture = temp;
+        }
         const cover = Math.max(PW / w, PH / h);
         if (c.mode === 'fill') {
             const dw = w * cover;
             const dh = h * cover;
-            ctx.drawImage(el, (PW - dw) * c.fillX, (PH - dh) / 2, dw, dh);
+            ctx.drawImage(picture, left, top, w, h, (PW - dw) * c.fillX, (PH - dh) / 2, dw, dh);
         }
         else {
             ctx.filter = `blur(${(c.blur / 2) * (PW / 1080) * 2}px) brightness(${c.dim})`;
             const dw = w * cover;
             const dh = h * cover;
-            ctx.drawImage(el, (PW - dw) / 2, (PH - dh) / 2, dw, dh);
+            ctx.drawImage(picture, left, top, w, h, (PW - dw) / 2, (PH - dh) / 2, dw, dh);
             ctx.filter = 'none';
             const fit = Math.min((PW * c.fgScale) / w, PH / h);
             const fw = w * fit;
             const fh = h * fit;
-            ctx.drawImage(el, (PW - fw) / 2, PH * c.fgY - fh / 2, fw, fh);
+            ctx.drawImage(picture, left, top, w, h, (PW - fw) / 2, PH * c.fgY - fh / 2, fw, fh);
         }
         ctx.restore();
     };
+    const lastShot = useRef(null);
     const fxCanvas = useRef(null);
     /** Flash / zoom / whip / glitch around V1 cuts (same timing as the export). */
     const drawTransition = (ctx, tlx, time) => {
+        const shot = locate(tlx, time);
+        const incoming = shot.seg.transitionIn;
+        if ((incoming === 'dissolve' || incoming === 'wipe') && shot.i > 0) {
+            const image = lastShot.current?.index === shot.i - 1 ? lastShot.current.image : null;
+            const fraction = shot.local / Math.min(0.35, segDur(shot.seg));
+            if (image && fraction < 1) {
+                ctx.save();
+                if (incoming === 'wipe') {
+                    ctx.beginPath();
+                    ctx.rect(PW * fraction, 0, PW, PH);
+                    ctx.clip();
+                }
+                else
+                    ctx.globalAlpha = 1 - fraction;
+                ctx.drawImage(image, 0, 0);
+                ctx.restore();
+            }
+        }
+        const nextTransition = tlx.base[shot.i + 1]?.transitionIn;
+        if (nextTransition === 'wipe' || nextTransition === 'dissolve') {
+            const image = lastShot.current?.index === shot.i ? lastShot.current.image : document.createElement('canvas');
+            if (image.width !== PW || image.height !== PH) {
+                image.width = PW;
+                image.height = PH;
+            }
+            image.getContext('2d').drawImage(ctx.canvas, 0, 0);
+            lastShot.current = { index: shot.i, image };
+        }
         const [pre, post] = TRANSITION_SPAN;
         let at = 0;
         for (let i = 0; i < tlx.base.length; i++) {
             const seg = tlx.base[i];
-            if (i > 0 && seg.transitionIn && seg.transitionIn !== 'none' && time >= at - pre && time < at + post) {
+            if (i > 0 && seg.transitionIn && !['none', 'wipe', 'dissolve'].includes(seg.transitionIn) && time >= at - pre && time < at + post) {
                 const peak = Math.max(0, 1 - Math.abs(time - at) / ((pre + post) / 1.6));
                 if (seg.transitionIn === 'flash') {
                     ctx.fillStyle = `rgba(255,255,255,${0.85 * peak})`;
@@ -765,6 +1151,27 @@ export const NleEditorPage = ({ clipId }) => {
             ctx.globalCompositeOperation = o.blend === 'normal' ? 'source-over' : o.blend;
             ctx.translate(k.x * PW, k.y * PH);
             ctx.rotate((k.rotation * Math.PI) / 180);
+            if (o.mask) {
+                ctx.beginPath();
+                if (o.mask === 'ellipse')
+                    ctx.ellipse(0, 0, bw / 2, bh / 2, 0, 0, 2 * Math.PI);
+                else
+                    ctx.rect(-bw * 0.4, -bh * 0.4, bw * 0.8, bh * 0.8);
+                ctx.clip();
+            }
+            if (o.roto) {
+                ctx.beginPath();
+                const vertices = pathAt(o, time - o.start);
+                if (!vertices.length) {
+                    ctx.restore();
+                    continue;
+                }
+                if (o.roto.invert)
+                    ctx.rect(-bw / 2, -bh / 2, bw, bh);
+                outline(vertices, o.roto.smooth ?? 0).forEach(([x, y], i) => i ? ctx.lineTo((x - 0.5) * bw, (y - 0.5) * bh) : ctx.moveTo((x - 0.5) * bw, (y - 0.5) * bh));
+                ctx.closePath();
+                ctx.clip('evenodd');
+            }
             ctx.drawImage(src, -bw / 2, -bh / 2, bw, bh);
             ctx.restore();
         }
@@ -780,10 +1187,25 @@ export const NleEditorPage = ({ clipId }) => {
         drawTransition(ctx, tlx, time);
         drawOverlays(ctx, tlx, time);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [elFor, vaultById]);
+    }, [elFor, vaultById, PW, PH]);
     redrawRef.current = () => {
         if (!playing)
             draw();
+    };
+    // A1 cuts are offsets in timeline seconds from their corresponding V1 cuts.
+    const bounds = (s) => s.kind === 'source'
+        ? [srcOffsetRef.current, srcOffsetRef.current + (meta?.source?.durationSec || 0)]
+        : [0, vaultById.get(s.assetId || '')?.durationSec || 0];
+    const cutLimits = (t, i) => {
+        const p = t.base[i - 1], s = t.base[i];
+        if (!p || !s || p.endSpeed || s.endSpeed || s.kind === 'freeze' || p.kind === 'freeze')
+            return [0, 0];
+        return [-Math.min(5, segDur(p) * 0.49, Math.max(0, s.srcIn - bounds(s)[0]) / s.speed),
+            Math.min(5, segDur(s) * 0.49, Math.max(0, bounds(p)[1] - p.srcOut) / p.speed)];
+    };
+    const audioEdge = (t, i) => {
+        const [lo, hi] = cutLimits(t, i);
+        return clamp(t.base[i]?.audioCut || 0, lo, hi);
     };
     // ---- media sync ------------------------------------------------------------------------------
     const syncMedia = useCallback((time, isPlaying) => {
@@ -797,6 +1219,26 @@ export const NleEditorPage = ({ clipId }) => {
         const sv = sourceVideo.current;
         const sfxActive = tlx.audio.some((a) => time >= a.start && time < a.end);
         const baseVol = clamp(dbToGain(tlx.baseAudio.gainDb) * (tlx.baseAudio.duck && sfxActive ? dbToGain(tlx.baseAudio.duckDb) : 1), 0, 1);
+        const shift = audioEdge(tlx, loc.i), next = audioEdge(tlx, loc.i + 1);
+        const usePrev = loc.local < shift, useNext = loc.local >= segDur(seg) + next && next < 0;
+        const other = usePrev ? tlx.base[loc.i - 1] : useNext ? tlx.base[loc.i + 1] : null;
+        const aux = bridge.current;
+        if (aux && other && !other.muted && isPlaying) {
+            const url = other.kind === 'source' ? sv?.src : API_BASE + (vaultById.get(other.assetId || '')?.url || '');
+            const target = (usePrev ? other.srcOut + loc.local * other.speed : other.srcIn + (loc.local - segDur(seg)) * other.speed)
+                - (other.kind === 'source' ? srcOffsetRef.current : 0);
+            if (url && aux.getAttribute('src') !== url)
+                aux.src = url;
+            if (aux.paused || Math.abs(aux.currentTime - target) > 0.09)
+                aux.currentTime = Math.max(0, target);
+            aux.volume = baseVol;
+            aux.playbackRate = other.speed;
+            aux.preservesPitch = other.preservePitch;
+            if (aux.paused)
+                aux.play().catch(() => { });
+        }
+        else
+            aux?.pause();
         const syncVideo = (v, target, rate, run, pitch, vol) => {
             if (Math.abs(v.currentTime - target) > (run ? 0.3 : 0.02))
                 v.currentTime = target;
@@ -810,7 +1252,7 @@ export const NleEditorPage = ({ clipId }) => {
         };
         if (sv) {
             if (usesSource)
-                syncVideo(sv, mt - srcOffsetRef.current, seg.kind === 'freeze' ? 1 : seg.speed, isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted ? 0 : baseVol);
+                syncVideo(sv, mt - srcOffsetRef.current, seg.kind === 'freeze' ? 1 : rateAt(seg, loc.local), isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted || other ? 0 : baseVol);
             else if (!sv.paused)
                 sv.pause();
         }
@@ -820,7 +1262,7 @@ export const NleEditorPage = ({ clipId }) => {
             if (el instanceof HTMLVideoElement) {
                 wanted.add(seg.assetId);
                 el.muted = false;
-                syncVideo(el, mt, seg.kind === 'freeze' ? 1 : seg.speed, isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted ? 0 : baseVol);
+                syncVideo(el, mt, seg.kind === 'freeze' ? 1 : rateAt(seg, loc.local), isPlaying && seg.kind !== 'freeze', seg.preservePitch, seg.muted || other ? 0 : baseVol);
             }
         }
         for (const o of tlx.overlays) {
@@ -838,7 +1280,7 @@ export const NleEditorPage = ({ clipId }) => {
             if (el instanceof HTMLVideoElement && !wanted.has(id) && !el.paused)
                 el.pause();
         });
-    }, [elFor, vaultById]);
+    }, [elFor, vaultById, meta]);
     const stopSfx = () => {
         playingNodes.current.forEach((n) => {
             try {
@@ -868,6 +1310,14 @@ export const NleEditorPage = ({ clipId }) => {
             src.connect(g).connect(ctx.destination);
             const delay = Math.max(0, a.start - from);
             const offset = a.assetIn + Math.max(0, from - a.start);
+            if (a.levels?.length) {
+                const gain = g.gain.value, at = Math.max(0, from - a.start), keys = [...a.levels].sort((x, y) => x.t - y.t);
+                const start = ctx.currentTime + delay;
+                g.gain.setValueAtTime(gain * dbToGain(lerpKeys(keys, at, ['v']).v), start);
+                for (const key of keys)
+                    if (key.t > at)
+                        g.gain.exponentialRampToValueAtTime(gain * dbToGain(key.v), start + key.t - at);
+            }
             src.start(ctx.currentTime + delay, offset, Math.max(0.01, a.end - Math.max(a.start, from)));
             playingNodes.current.push({ src, end: a.end });
         }
@@ -903,7 +1353,7 @@ export const NleEditorPage = ({ clipId }) => {
             syncMedia(clock.current.T, false);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [playing]);
+    }, [playing, draw, syncMedia, proxy]);
     // redraw when paused & something changes
     useEffect(() => {
         if (playing || !tl)
@@ -913,7 +1363,7 @@ export const NleEditorPage = ({ clipId }) => {
         draw();
         const id = setTimeout(draw, 120); // after seeks settle
         return () => clearTimeout(id);
-    }, [tl, T, playing, draw, syncMedia, total]);
+    }, [tl, T, playing, draw, syncMedia, total, proxy]);
     useEffect(() => {
         const sv = sourceVideo.current;
         const onSeek = () => !playing && draw();
@@ -990,12 +1440,13 @@ export const NleEditorPage = ({ clipId }) => {
         }
         return next;
     };
-    const memeIt = async () => {
+    const [pickerOpen, setPickerOpen] = useState(false);
+    const memeIt = async (settings) => {
         if (!tl)
             return;
         setBusy('Building the auto-edit…');
         try {
-            const r = await apiFetch(`/api/v1/clips/${clipId}/meme-it`, { method: 'POST' });
+            const r = await apiFetch(`/api/v1/clips/${clipId}/meme-it`, { method: 'POST', body: JSON.stringify(settings) });
             const vv = await apiFetch('/api/v1/vault');
             setVault(vv.items);
             commit(r.timeline);
@@ -1236,7 +1687,7 @@ export const NleEditorPage = ({ clipId }) => {
         setToast(`Sliced the segment under the playhead into ${sliceN} equal parts`);
     };
     /** Length used when a video/image goes into the main video (clips can be longer than memes). */
-    const fullDur = (v) => (v.kind === 'image' ? 2.5 : clamp(v.durationSec, 0.3, 120));
+    const fullDur = (v) => (v.kind === 'image' ? 2.5 : Math.max(0.05, v.durationSec));
     /**
      * Puts a vault item on the timeline:
      *  - insert: into the main video at `at` (everything after moves later)
@@ -1286,6 +1737,32 @@ export const NleEditorPage = ({ clipId }) => {
             setSel({ type: 'base', id: seg.id });
             flashCut(at);
             notifyUndo(`Inserted "${v.name}" (${d.toFixed(1)} s) — the rest moved later`);
+            return true;
+        }
+        if (mode === 'overwrite' || mode === 'broll') {
+            const len = Math.min(fullDur(v), totalDur(cur) - at);
+            if (len < 0.1) {
+                setToast('Move the playhead earlier');
+                return false;
+            }
+            if (mode === 'broll') {
+                const next = stampAsset(cur, { ...v, hasAudio: false }, at, len, { x: 0.5, y: 0.5 });
+                next.overlays[next.overlays.length - 1].fullFrame = true;
+                commit(next);
+            }
+            else {
+                const left = splitBase(cur, at);
+                const right = splitBase(left.tl, at + len);
+                const seg = { id: uid('seg'), kind: 'asset', assetId: v.id, srcIn: 0, srcOut: len, speed: 1, preservePitch: true };
+                const base = [...right.tl.base];
+                if (Math.abs(baseStart(right.tl, right.at) - baseStart(right.tl, left.at) - len) > 0.0001) {
+                    setToast('Move the overwrite at least one frame away from a cut');
+                    return false;
+                }
+                base.splice(left.at, right.at - left.at, seg);
+                commit({ ...cur, base });
+                setSel({ type: 'base', id: seg.id });
+            }
             return true;
         }
         // on top
@@ -1609,7 +2086,7 @@ export const NleEditorPage = ({ clipId }) => {
     useEffect(() => {
         const onKey = (e) => {
             const tag = e.target?.tagName;
-            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !tl || addSheet)
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !tl || addSheet || autoTrack || tracing)
                 return;
             const k = e.key.toLowerCase();
             if (e.code === 'Space') {
@@ -1622,6 +2099,11 @@ export const NleEditorPage = ({ clipId }) => {
             }
             else if (e.metaKey || e.ctrlKey) {
                 return;
+            }
+            else if (k === 'arrowright' || k === 'arrowleft') {
+                e.preventDefault();
+                setPlaying(false);
+                seek((Math.round(clock.current.T * tl.fps) + (k === 'arrowleft' ? -1 : 1)) / tl.fps);
             }
             else if (k === 's') {
                 e.preventDefault();
@@ -1690,10 +2172,14 @@ export const NleEditorPage = ({ clipId }) => {
     }, [toast, toastUndo]); // eslint-disable-line react-hooks/exhaustive-deps
     // ---- save / export --------------------------------------------------------------------------
     const save = async () => {
+        if (parents.length) {
+            setToast('Apply the nested edit and return to the parent first');
+            return false;
+        }
         if (!tl)
             return false;
         try {
-            await apiFetch(`/api/v1/clips/${clipId}/timeline`, { method: 'PUT', body: JSON.stringify({ timeline: tl }) });
+            await apiFetch(`/api/v1/clips/${clipId}/timeline`, { method: 'PUT', body: JSON.stringify({ timeline: { ...tl, base: tl.base.map((s, i) => ({ ...s, audioCut: audioEdge(tl, i) })) } }) });
             setDirty(false);
             setToast('Saved');
             return true;
@@ -1892,7 +2378,8 @@ export const NleEditorPage = ({ clipId }) => {
             setBusy(null);
         }
     };
-    const filteredVault = vault.filter((v) => (vaultCat === 'All' || v.category === vaultCat || (vaultCat === 'Favorites' && v.favorite)) &&
+    const filteredVault = vault.filter((v) => (!bin || v.bin === bin) &&
+        (vaultCat === 'All' || v.category === vaultCat || (vaultCat === 'Favorites' && v.favorite)) &&
         (!vaultQ || `${v.name} ${v.tags.join(' ')}`.toLowerCase().includes(vaultQ.toLowerCase())));
     // =============================================================================================
     // Timeline UI interactions
@@ -2108,7 +2595,7 @@ export const NleEditorPage = ({ clipId }) => {
                     snapped = hit.t;
                 }
             }
-            const dt = dx * (s0.kind === 'freeze' ? 1 : s0.speed);
+            const dt = dx * (s0.kind === 'freeze' ? 1 : (s0.speed + (s0.endSpeed ?? s0.speed)) / 2);
             let seg;
             if (s0.kind === 'freeze')
                 seg = { ...s0, freezeDur: clamp((s0.freezeDur || 1) + (side === 'r' ? dt : -dt), 0.1, 30) };
@@ -2164,13 +2651,256 @@ export const NleEditorPage = ({ clipId }) => {
     const width = Math.max(600, total * pxPerSec + 120);
     const segStarts = [];
     tl.base.reduce((acc, s) => (segStarts.push(acc), acc + segDur(s)), 0);
-    return (_jsxs("div", { className: "h-dvh w-full bg-zinc-950 text-white flex flex-col overflow-hidden select-none", children: [_jsx("video", { ref: sourceVideo, src: meta.source?.url ? `${API_BASE}${meta.source.url}` : undefined, crossOrigin: "anonymous", preload: "auto", playsInline: true, className: "hidden" }), _jsxs("header", { className: "h-12 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0", children: [_jsxs("div", { className: "flex items-center gap-2 min-w-0", children: [_jsx("button", { onClick: () => navigate(`/project/${meta.clip.projectId}`), className: "p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-400", "aria-label": "Back", children: _jsx(ArrowLeft, { className: "w-4 h-4" }) }), _jsxs("div", { className: "min-w-0", children: [_jsx("p", { className: "text-sm font-bold truncate", children: meta.clip.title }), _jsxs("p", { className: "text-[10px] text-zinc-500", children: ["1080\u00D71920 \u00B7 ", tl.fps, " fps \u00B7 ", fmt(total), dirty ? ' · unsaved' : ''] })] })] }), _jsxs("div", { className: "flex items-center gap-1.5", children: [_jsx("button", { onClick: undo, disabled: !past.length, className: "p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30", "aria-label": "Undo", children: _jsx(Undo2, { className: "w-4 h-4" }) }), _jsx("button", { onClick: redo, disabled: !future.length, className: "p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30", "aria-label": "Redo", children: _jsx(Redo2, { className: "w-4 h-4" }) }), _jsx("button", { onClick: save, disabled: !dirty, className: "px-3 py-1.5 rounded-lg border border-zinc-700 text-xs font-semibold disabled:opacity-40", children: "Save" }), _jsx("button", { onClick: exportClip, disabled: !!job && ['queued', 'rendering'].includes(job.status), className: "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 disabled:opacity-70", children: job && ['queued', 'rendering'].includes(job.status) ? (_jsxs(_Fragment, { children: [_jsx(Loader2, { className: "w-3.5 h-3.5 animate-spin" }), " ", Math.round(job.progress * 100), "%"] })) : (_jsxs(_Fragment, { children: [_jsx(Download, { className: "w-3.5 h-3.5" }), " Export"] })) })] })] }), _jsxs("div", { className: "h-11 bg-zinc-900/70 border-b border-zinc-800 px-2 sm:px-3 flex items-center gap-1.5 shrink-0", children: [_jsxs("div", { className: "flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0", children: [_jsx("button", { onClick: memeIt, title: "One-click auto-edit: punch zoom, freeze + boom + sticker, instant replay, crowd roar", className: "flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-amber-500 to-pink-600", children: "\u2728 Meme it" }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsx(ToolBtn, { on: tool === 'select', onClick: () => setTool('select'), title: "Select and move clips (V)", children: _jsx(MousePointer2, { className: "w-3.5 h-3.5" }) }), _jsxs(ToolBtn, { on: tool === 'blade', onClick: () => setTool(tool === 'blade' ? 'select' : 'blade'), title: "Blade: click any clip on the timeline to cut it there (C)", children: [_jsx(Scissors, { className: "w-3.5 h-3.5" }), " Blade"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs(ToolBtn, { onClick: splitAction, title: sel ? 'Split the selected clip at the playhead (B)' : 'Split the main video at the playhead (B)', children: [_jsx(SquareSplitHorizontal, { className: "w-3.5 h-3.5" }), " Split"] }), _jsxs(ToolBtn, { onClick: deleteSelected, disabled: !sel || (sel.type === 'base' && tl.base.length <= 1), danger: true, title: "Delete the selected clip (Delete)", children: [_jsx(Trash2, { className: "w-3.5 h-3.5" }), " Delete"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), title: "Add a clip, a moment of the original video, an upload or a meme (A)", className: "flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Add media"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs("button", { onClick: (e) => {
+    const color = tl.color || neutral;
+    const mix = tl.mix || { volume: 0, bass: 0, treble: 0, denoise: false, compressor: false, lufs: 0 };
+    const output = tl.output || { fadeIn: 0, fadeOut: 0, mbps: 12, rate: 'auto', blend: false };
+    const fade = Math.min(1, output.fadeIn ? T / output.fadeIn : 1, output.fadeOut ? Math.max(0, total - T) / output.fadeOut : 1);
+    const intercept = (1 - color.contrast) / 2, gain = 2 ** color.exposure * color.contrast;
+    const channels = _jsxs(_Fragment, { children: [_jsx("feFuncR", { type: "linear", slope: gain * (1 + color.warmth * 0.25), intercept: intercept }), _jsx("feFuncG", { type: "linear", slope: gain, intercept: intercept }), _jsx("feFuncB", { type: "linear", slope: gain * (1 - color.warmth * 0.25), intercept: intercept })] });
+    const idx = selBase ? tl.base.indexOf(selBase) : -1;
+    const [early, late] = cutLimits(tl, idx);
+    const shift = audioEdge(tl, idx);
+    const adjust = (kind, dir) => {
+        const base = tl.base.map(s => ({ ...s })), dt = dir / tl.fps;
+        const p = base[idx - 1], s = base[idx], n = base[idx + 1];
+        const affected = kind === 'Slip' ? [s] : kind === 'Roll' ? [p, s] : [p, n];
+        if (affected.some(v => !v || v.kind === 'freeze' || v.endSpeed))
+            return setToast('Select adjacent video clips with spare footage');
+        if (kind === 'Slip') {
+            s.srcIn += dt * s.speed;
+            s.srcOut += dt * s.speed;
+        }
+        else {
+            p.srcOut += dt * p.speed;
+            const right = kind === 'Roll' ? s : n;
+            right.srcIn += dt * right.speed;
+        }
+        if (affected.some(v => v.srcIn < bounds(v)[0] - 0.0001 || v.srcOut > bounds(v)[1] + 0.0001 || (v.srcOut - v.srcIn) / v.speed < 0.05))
+            return setToast('No more source frames in this direction');
+        commit({ ...tl, base });
+    };
+    const switchAngle = (id, delta = 0) => {
+        const start = Math.round(clock.current.T * tl.fps) / tl.fps;
+        const v = vaultById.get(id), assetIn = start + delta;
+        if (id && (!v || assetIn < 0 || assetIn >= v.durationSec))
+            return setToast('Angle has no frame here. Check sync offset.');
+        const overlays = tl.overlays.filter(o => !o.angle || o.start < start).map(o => o.angle ? { ...o, end: Math.min(o.end, start) } : o);
+        if (v && start < total)
+            overlays.push({ id: uid('cam'), track: 2, angle: true, assetId: id, assetIn, start,
+                end: Math.min(total, v.durationSec - delta), fullFrame: true, blend: 'normal', keyframes: [{ t: 0, x: 0.5, y: 0.5, opacity: 1, scale: 1, rotation: 0 }] });
+        commit({ ...tl, overlays });
+    };
+    const ramp = (seg, to) => {
+        const next = { ...seg, endSpeed: to === seg.speed ? undefined : to, preservePitch: true };
+        const delta = segDur(next) - segDur(seg);
+        commit(rippleAfter({ ...tl, base: tl.base.map(s => s.id === seg.id ? next : s) }, segStarts[idx] + segDur(seg), delta));
+    };
+    const loadSequence = (doc, at, changed) => {
+        setJob(null);
+        setPlaying(false);
+        setPast([]);
+        setFuture([]);
+        setSel(null);
+        setPhonePanel(null);
+        clock.current.T = at;
+        setT(at);
+        setTl(doc);
+        setDirty(changed);
+    };
+    const openNested = async (id) => {
+        try {
+            const { timeline } = await apiFetch('/api/v1/clips/' + clipId + '/compound/' + id);
+            setParents([...parents, { timeline: tl, id, at: T, dirty }]);
+            loadSequence(timeline, 0, false);
+        }
+        catch (e) {
+            setToast(e.message);
+        }
+    };
+    const renderNested = async (apply) => {
+        const parent = parents[parents.length - 1];
+        if (apply && parent?.timeline.stage === 'Picture lock')
+            return setToast('Unlock the parent sequence first');
+        if (!apply && tl.stage === 'Picture lock')
+            return setToast('Switch to Fine cut first');
+        setPlaying(false);
+        setBusy('Rendering nested sequence…');
+        try {
+            const { item } = await apiFetch('/api/v1/clips/' + clipId + '/delivery/compound', { method: 'POST', body: JSON.stringify({ timeline: tl }) });
+            setVault(list => [item, ...list]);
+            if (apply && parent) {
+                const parentDoc = parent.timeline;
+                const original = vaultById.get(parent.id)?.durationSec || 0;
+                const base = parentDoc.base.map(s => s.assetId !== parent.id ? s : { ...s, assetId: item.id,
+                    srcIn: Math.min(s.srcIn, Math.max(0, item.durationSec - 0.05)),
+                    srcOut: Math.abs(s.srcOut - original) < 0.1 ? item.durationSec : Math.min(s.srcOut, item.durationSec) });
+                const replace = (x) => x.assetId === parent.id ? { ...x, assetId: item.id } : x;
+                const doc = { ...parentDoc, base, overlays: parentDoc.overlays.map(replace), audio: parentDoc.audio.map(replace) };
+                setParents(parents.slice(0, -1));
+                loadSequence(doc, Math.min(parent.at, totalDur(doc)), true);
+                setPast([parentDoc]);
+            }
+            else {
+                const segment = { id: uid('seq'), kind: 'asset', assetId: item.id, srcIn: 0, srcOut: item.durationSec, speed: 1, preservePitch: true };
+                commit({ version: 1, width: tl.width, height: tl.height, fps: tl.fps, base: [segment], audio: [], camera: [], overlays: [], captions: [],
+                    baseAudio: { gainDb: 0, duck: false, duckDb: -10 }, canvas: { ...tl.canvas, mode: 'fill', fillX: 0.5 } });
+                setSel({ type: 'base', id: segment.id });
+            }
+            setToast('Nested sequence updated. Save the parent to keep this change.');
+        }
+        catch (e) {
+            setToast(e.message);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const develop = async (files) => {
+        if (!files.length)
+            return;
+        files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        try {
+            setBusy('Staging RAW frames…');
+            const { id } = await apiFetch('/api/v1/vault/raw/start', { method: 'POST' });
+            for (let i = 0; i < files.length; i++) {
+                setBusy('Uploading RAW ' + (i + 1) + ' / ' + files.length);
+                await apiFetch('/api/v1/vault/raw/' + id + '/frame/' + i, { method: 'POST', body: files[i], headers: { 'Content-Type': 'application/octet-stream' } });
+            }
+            setBusy('Developing RAW to ProRes and H.264…');
+            const { item } = await apiFetch('/api/v1/vault/raw/' + id + '/develop', { method: 'POST', body: JSON.stringify({ ...raw, name: files[0].name.slice(0, 72) + ' · RAW', fps: tl.fps }) });
+            setVault(list => [item, ...list]);
+            setVaultCat('Clips');
+            setBin('');
+            setVaultQ('');
+            setVaultSel(item.id);
+            setToast('Developed frames in Clips');
+        }
+        catch (e) {
+            setToast(e.message);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const originalShots = (doc) => doc.base.map(s => s.repairOffset === undefined ? s : {
+        ...s, kind: s.kind === 'freeze' ? 'freeze' : 'source', freezeOf: s.kind === 'freeze' ? 'source' : undefined,
+        assetId: undefined, srcIn: s.srcIn + s.repairOffset, srcOut: s.srcOut + s.repairOffset, repairOffset: undefined
+    });
+    const aiRepair = async () => {
+        if (!tl || busy)
+            return;
+        const original = originalShots(tl);
+        const fromSource = (s) => s.kind === 'source' || (s.kind === 'freeze' && s.freezeOf !== 'asset');
+        const shots = original.filter(fromSource);
+        if (!shots.length)
+            return setToast('Select a timeline with original source footage.');
+        const start = Math.min(...shots.map(s => s.srcIn));
+        const end = Math.max(...shots.map(s => Math.max(s.srcOut, s.srcIn + .1)));
+        setPlaying(false);
+        setBusy('Finding the banner…');
+        try {
+            let job = await apiFetch('/api/v1/clips/' + clipId + '/ai-repair', { method: 'POST', body: JSON.stringify({ start, end }) });
+            const since = Date.now();
+            while (job.status === 'running') {
+                setBusy('AI repair · ' + Math.floor((Date.now() - since) / 1000) + 's · processing on Mac');
+                await new Promise(resolve => setTimeout(resolve, 2500));
+                job = await apiFetch('/api/v1/ai-repair/' + job.id);
+            }
+            if (!job.item)
+                throw Error(job.error || 'Repair unavailable');
+            const item = job.item;
+            setVault(items => [item, ...items.filter(v => v.id !== item.id)]);
+            if (tlRef.current !== tl)
+                return setToast('Timeline changed. AI copy saved in Clips. Run again to apply.');
+            const base = original.map(s => !fromSource(s) ? s : { ...s, kind: s.kind === 'freeze' ? 'freeze' : 'asset',
+                freezeOf: s.kind === 'freeze' ? 'asset' : undefined, assetId: item.id, repairOffset: start,
+                srcIn: s.srcIn - start, srcOut: s.srcOut - start });
+            commit({ ...tl, base, canvas: { ...tl.canvas, trim: undefined, repair: undefined } });
+            setPhonePanel(null);
+            setToast('AI repair ready. Review and save.');
+        }
+        catch (e) {
+            setToast(e.message);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const deliver = async () => {
+        if (!(await save()))
+            return;
+        setDownload(null);
+        setBusy('Rendering ' + delivery + '…');
+        try {
+            const res = await fetch(API_BASE + '/api/v1/clips/' + clipId + '/delivery/' + delivery, { method: 'POST', headers: {
+                    Authorization: 'Bearer ' + localStorage.getItem('kf_token'), 'x-workspace-id': localStorage.getItem('kf_ws_id') || ''
+                } });
+            if (!res.ok)
+                throw Error((await res.json()).errMsg || 'Export failed');
+            const a = document.createElement('a');
+            const ext = { exchange: 'zip', aaf: 'aaf', hevc: 'mp4', mkv: 'mkv', prores: 'mov', dnxhr: 'mov', a1: 'wav', fx: 'wav' }[delivery];
+            const blob = await res.blob();
+            a.href = URL.createObjectURL(blob);
+            a.download = clipId + '-' + delivery + '.' + ext;
+            setDownload({ url: a.href, name: a.download, size: blob.size });
+            a.click();
+        }
+        catch (e) {
+            setToast(e.message);
+        }
+        finally {
+            setBusy(null);
+        }
+    };
+    const downloadEdit = (edl, xml = false) => {
+        const escape = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const rate = '<rate><timebase>' + tl.fps + '</timebase><ntsc>FALSE</ntsc></rate>';
+        const fr = (s) => Math.round(s * tl.fps);
+        const parts = tl.base.map((s, i) => {
+            const name = escape(vaultById.get(s.assetId || '')?.name || meta.clip.title);
+            return `<clipitem id="clipitem-${i}"><name>${name}</name>${rate}<start>${fr(segStarts[i])}</start><end>${fr(segStarts[i] + segDur(s))}</end><in>${fr(s.srcIn)}</in><out>${fr(s.srcOut)}</out><file id="file-${i}"><name>${name}</name>${rate}</file></clipitem>`;
+        });
+        const sequence = `<?xml version="1.0" encoding="UTF-8"?><xmeml version="5"><sequence><name>KlipForge</name><duration>${fr(total)}</duration>${rate}<media><video><format><samplecharacteristics>${rate}<width>${tl.width}</width><height>${tl.height}</height></samplecharacteristics></format><track>${parts.join('')}</track></video></media></sequence></xmeml>`;
+        const rows = tl.base.map((s, i) => {
+            const tc = (n) => timecode(n, tl.fps);
+            const reel = s.kind === 'asset' ? 'AX' + String(i + 1).padStart(5, '0') : 'SOURCE';
+            return String(i + 1).padStart(3, '0') + '  ' + reel.padEnd(8) + ' V     C        ' + [s.srcIn, s.srcOut, segStarts[i], segStarts[i] + segDur(s)].map(tc).join(' ') +
+                '\n* FROM CLIP NAME: ' + (vaultById.get(s.assetId || '')?.name || meta.clip.title);
+        });
+        const text = xml ? sequence : edl ? 'TITLE: KLIPFORGE\nFCM: NON-DROP FRAME\n\n' + rows.join('\n\n') : JSON.stringify(tl, null, 2);
+        const anchor = document.createElement('a');
+        anchor.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+        anchor.download = clipId + (xml ? '.xml' : edl ? '.edl' : '.json');
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
+    };
+    return (_jsxs("div", { className: "h-dvh w-full bg-zinc-950 text-white flex flex-col overflow-hidden select-none", children: [autoTrack && selOverlay && vaultById.has(selOverlay.assetId) && _jsx(TapTracker, { o: selOverlay, item: vaultById.get(selOverlay.assetId), fps: tl.fps, at: T, close: () => setAutoTrack(false), apply: roto => {
+                    patchOverlay(selOverlay.id, { roto, mask: undefined });
+                    setAutoTrack(false);
+                    setPhonePanel(null);
+                    setToast('Tracking applied. Save to keep the mask.');
+                } }), tracing && selOverlay && vaultById.has(selOverlay.assetId) && _jsx(Trace, { o: selOverlay, item: vaultById.get(selOverlay.assetId), fps: tl.fps, at: T, close: () => setTracing(false), apply: roto => { patchOverlay(selOverlay.id, { roto, mask: undefined }); setTracing(false); } }), _jsx("audio", { ref: bridge, className: "hidden" }), _jsx("video", { ref: sourceVideo, src: meta.source?.url ? `${API_BASE}${proxy || meta.source.url}` : undefined, onError: () => { if (proxy) {
+                    setProxy('');
+                    setToast('Using original because the proxy could not load');
+                } }, crossOrigin: "anonymous", preload: "auto", playsInline: true, className: "hidden" }), !!parents.length && _jsxs("div", { className: "flex justify-between p-2 text-xs bg-violet-950 items-center", children: [_jsxs("strong", { children: ["Nested \u00B7 ", parents.length] }), _jsx("button", { className: "px-2 py-1 bg-zinc-800 rounded", onClick: () => {
+                            if (dirty && !confirm('Discard uncommitted nested changes?'))
+                                return;
+                            const last = parents[parents.length - 1];
+                            setParents(parents.slice(0, -1));
+                            loadSequence(last.timeline, last.at, last.dirty);
+                        }, children: "Cancel" }), _jsx("button", { className: "px-2 py-1 bg-violet-600 rounded", onClick: () => renderNested(true), children: "Apply to parent" })] }), _jsxs("header", { className: "h-12 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0", children: [_jsxs("div", { className: "flex items-center gap-2 min-w-0", children: [_jsx("button", { onClick: () => navigate(`/project/${meta.clip.projectId}`), className: "p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-400", "aria-label": "Back", children: _jsx(ArrowLeft, { className: "w-4 h-4" }) }), _jsxs("div", { className: "min-w-0", children: [_jsx(TitleEdit, { kind: "video", id: clipId, value: meta.clip.title, onSaved: title => setMeta((m) => ({ ...m, clip: { ...m.clip, title } })) }), _jsxs("p", { className: "text-[10px] text-zinc-500", children: [tl.width, "\u00D7", tl.height, " \u00B7 ", tl.fps, " fps \u00B7 ", fmt(total), dirty ? ' · unsaved' : ''] })] })] }), _jsxs("div", { className: "flex items-center gap-1.5", children: [_jsx("button", { onClick: undo, disabled: !past.length, className: "p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30", "aria-label": "Undo", children: _jsx(Undo2, { className: "w-4 h-4" }) }), _jsx("button", { onClick: redo, disabled: !future.length, className: "p-1.5 rounded-lg hover:bg-zinc-800 disabled:opacity-30", "aria-label": "Redo", children: _jsx(Redo2, { className: "w-4 h-4" }) }), _jsx("button", { onClick: save, disabled: !dirty || !!parents.length, className: "px-3 py-1.5 rounded-lg border border-zinc-700 text-xs font-semibold disabled:opacity-40", children: "Save" }), _jsx("button", { onClick: exportClip, disabled: !!parents.length || !!job && ['queued', 'rendering'].includes(job.status), className: "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 disabled:opacity-70", children: job && ['queued', 'rendering'].includes(job.status) ? (_jsxs(_Fragment, { children: [_jsx(Loader2, { className: "w-3.5 h-3.5 animate-spin" }), " ", Math.round(job.progress * 100), "%"] })) : (_jsxs(_Fragment, { children: [_jsx(Download, { className: "w-3.5 h-3.5" }), " Export"] })) })] })] }), _jsxs("div", { className: "h-11 bg-zinc-900/70 border-b border-zinc-800 px-2 sm:px-3 flex items-center gap-1.5 shrink-0", children: [_jsxs("div", { className: "flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0", children: [pickerOpen && _jsx(MemePicker, { close: () => setPickerOpen(false), apply: memeIt }), _jsx("button", { onClick: () => setPickerOpen(true), title: "Choose a meme format", className: "flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-amber-500 to-pink-600", children: "\u2728 Meme it" }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsx(ToolBtn, { on: tool === 'select', onClick: () => setTool('select'), title: "Select and move clips (V)", children: _jsx(MousePointer2, { className: "w-3.5 h-3.5" }) }), _jsxs(ToolBtn, { on: tool === 'blade', onClick: () => setTool(tool === 'blade' ? 'select' : 'blade'), title: "Blade: click any clip on the timeline to cut it there (C)", children: [_jsx(Scissors, { className: "w-3.5 h-3.5" }), " Blade"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs(ToolBtn, { onClick: splitAction, title: sel ? 'Split the selected clip at the playhead (B)' : 'Split the main video at the playhead (B)', children: [_jsx(SquareSplitHorizontal, { className: "w-3.5 h-3.5" }), " Split"] }), _jsxs(ToolBtn, { onClick: deleteSelected, disabled: !sel || (sel.type === 'base' && tl.base.length <= 1), danger: true, title: "Delete the selected clip (Delete)", children: [_jsx(Trash2, { className: "w-3.5 h-3.5" }), " Delete"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), title: "Add a clip, a moment of the original video, an upload or a meme (A)", className: "flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-bold whitespace-nowrap bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Add media"] }), _jsx("span", { className: "w-px h-5 bg-zinc-800 mx-0.5 shrink-0" }), _jsxs("button", { onClick: (e) => {
                                     const r = e.currentTarget.getBoundingClientRect();
                                     setMenu(menu?.id === 'speed' ? null : { id: 'speed', x: r.left, y: r.bottom + 4 });
                                 }, title: "Speed of the selected (or current) main-video clip", className: `flex items-center gap-1 px-2 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${menu?.id === 'speed' ? 'bg-[#5b3bb5] text-white' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'}`, children: [_jsx(Gauge, { className: "w-3.5 h-3.5" }), " Speed ", _jsx(ChevronDown, { className: "w-3 h-3" })] }), _jsxs(ToolBtn, { onClick: freezeAction, title: "Freeze the frame at the playhead (F)", children: [_jsx(Snowflake, { className: "w-3.5 h-3.5" }), " Freeze"] }), _jsxs("button", { onClick: (e) => {
                                     const r = e.currentTarget.getBoundingClientRect();
                                     setMenu(menu?.id === 'more' ? null : { id: 'more', x: Math.min(r.left, window.innerWidth - 268), y: r.bottom + 4 });
-                                }, title: "More tools", className: `flex items-center gap-1 px-2 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${menu?.id === 'more' ? 'bg-[#5b3bb5] text-white' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'}`, children: [_jsx(MoreHorizontal, { className: "w-3.5 h-3.5" }), " More"] }), (markIn !== null || markOut !== null) && (_jsxs("button", { onClick: () => (setMarkIn(null), setMarkOut(null)), title: "Clear the marked range", className: "text-[10px] text-amber-300 hover:text-white whitespace-nowrap px-1", children: ["Marked ", markIn !== null ? fmt(markIn) : '–', " \u2192 ", markOut !== null ? fmt(markOut) : '–', " \u2715"] }))] }), tool !== 'select' && (_jsx("span", { className: "ml-auto pl-2 text-[11px] text-amber-300 whitespace-nowrap hidden md:block", children: tool === 'blade' ? 'Click a clip to cut it · Esc to stop' : tool === 'zoom' ? 'Click the target on the canvas' : tool === 'track' ? (selOverlay ? 'Click the point to track' : 'Select an overlay first') : 'Click a colour on the overlay' }))] }), menu && (_jsxs(_Fragment, { children: [_jsx("div", { className: "fixed inset-0 z-[58]", onClick: () => setMenu(null) }), _jsx("div", { className: "fixed z-[59] w-64 bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl p-1.5 text-[12px]", style: { left: menu.x, top: menu.y }, children: menu.id === 'speed' ? (_jsxs(_Fragment, { children: [_jsx("p", { className: "px-2 py-1 text-[10px] font-bold uppercase text-zinc-500", children: selBase ? 'Selected clip' : 'Clip under the playhead' }), _jsx("div", { className: "grid grid-cols-5 gap-1 p-1", children: [0.25, 0.5, 1, 1.5, 2].map((v) => (_jsxs("button", { onClick: () => { setSpeed(v); setMenu(null); }, className: "py-1.5 rounded-md bg-zinc-800 hover:bg-[#5b3bb5] font-semibold", children: [v, "x"] }, v))) }), _jsxs("button", { onClick: () => { setSpeed('punch'); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["\u26A1 Punch speed ", _jsx("span", { className: "text-zinc-500", children: "\u00B7 fast build-up, slow-mo hit" })] })] })) : (_jsxs(_Fragment, { children: [_jsx("p", { className: "px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase text-zinc-500", children: "Mark a part of the video" }), _jsxs("button", { onClick: () => { setMarkIn(clock.current.T); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Mark start here ", _jsx("kbd", { className: "float-right text-zinc-500", children: "I" })] }), _jsxs("button", { onClick: () => { setMarkOut(clock.current.T); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Mark end here ", _jsx("kbd", { className: "float-right text-zinc-500", children: "O" })] }), _jsxs("button", { onClick: () => { setMenu(null); markIn !== null && markOut !== null ? cutRange(markIn, markOut, 'Cut the marked part') : setToast('Mark a start and an end first'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Cut out the marked part ", _jsx("kbd", { className: "float-right text-zinc-500", children: "X" })] }), _jsx("button", { onClick: () => { setMenu(null); keepRange(); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Keep only the marked part" }), _jsx("p", { className: "px-2 pt-2 pb-0.5 text-[10px] font-bold uppercase text-zinc-500 border-t border-zinc-800 mt-1", children: "Whole video" }), _jsx("button", { onClick: () => { setMenu(null); trimToPlayhead('start'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Delete everything before the playhead" }), _jsx("button", { onClick: () => { setMenu(null); trimToPlayhead('end'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Delete everything after the playhead" }), _jsxs("div", { className: "flex items-center gap-2 px-2 py-1.5", children: [_jsx("button", { onClick: () => { setMenu(null); sliceAction(); }, className: "hover:underline", children: "Cut the current clip into" }), _jsx("input", { type: "number", min: 2, max: 12, value: sliceN, onChange: (e) => setSliceN(clamp(Math.round(Number(e.target.value) || 2), 2, 12)), "aria-label": "Number of parts", className: "w-12 px-1 py-0.5 rounded bg-zinc-800 text-center" }), _jsx("span", { children: "parts" })] }), _jsx("p", { className: "px-2 pt-2 pb-0.5 text-[10px] font-bold uppercase text-zinc-500 border-t border-zinc-800 mt-1", children: "Effects" }), _jsxs("button", { onClick: () => { setMenu(null); setTool('zoom'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800 flex items-center gap-1.5", children: [_jsx(ZoomIn, { className: "w-3.5 h-3.5" }), " Punch zoom ", _jsx("kbd", { className: "ml-auto text-zinc-500", children: "Z" })] }), _jsxs("button", { onClick: () => { setMenu(null); setTool('track'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800 flex items-center gap-1.5", children: [_jsx(Crosshair, { className: "w-3.5 h-3.5" }), " Make an overlay follow something ", _jsx("kbd", { className: "ml-auto text-zinc-500", children: "T" })] })] })) })] })), selInfo && (_jsxs("div", { className: "h-10 bg-zinc-950 border-b border-zinc-800 px-2 sm:px-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0", children: [_jsxs("span", { className: "flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200 whitespace-nowrap mr-1 max-w-[220px]", children: [_jsx("span", { className: `w-2.5 h-2.5 rounded-sm shrink-0 ${selInfo.color}` }), _jsx("span", { className: "truncate", children: selInfo.label }), _jsxs("span", { className: "text-zinc-500 font-mono", children: [selInfo.dur.toFixed(1), "s"] })] }), _jsxs(ToolBtn, { onClick: splitAction, title: "Split this clip at the playhead (B)", children: [_jsx(SquareSplitHorizontal, { className: "w-3.5 h-3.5" }), " Split here"] }), _jsxs(ToolBtn, { onClick: () => trimSelected('left'), title: "Delete the part of this clip before the playhead (Q)", children: [_jsx(ArrowLeftToLine, { className: "w-3.5 h-3.5" }), " Trim start"] }), _jsxs(ToolBtn, { onClick: () => trimSelected('right'), title: "Delete the part of this clip after the playhead (W)", children: ["Trim end ", _jsx(ArrowRightToLine, { className: "w-3.5 h-3.5" })] }), _jsxs(ToolBtn, { onClick: duplicateSelected, title: "Copy this clip right after itself (D)", children: [_jsx(Copy, { className: "w-3.5 h-3.5" }), " Duplicate"] }), (sel?.type === 'base' || sel?.type === 'overlay') && (_jsxs(ToolBtn, { onClick: () => setAddSheet({ mode: 'replace' }), title: "Swap this clip for another clip, video or image", children: [_jsx(Replace, { className: "w-3.5 h-3.5" }), " Replace"] })), _jsxs(ToolBtn, { onClick: deleteSelected, danger: true, disabled: sel?.type === 'base' && tl.base.length <= 1, title: "Delete this clip (Delete)", children: [_jsx(Trash2, { className: "w-3.5 h-3.5" }), " Delete"] }), _jsx("button", { onClick: () => setSel(null), className: "ml-auto pl-2 text-[11px] font-semibold text-zinc-400 hover:text-white whitespace-nowrap", children: "Done" })] })), _jsxs("div", { className: "flex-1 min-h-0 flex overflow-hidden", children: [phonePanel && _jsx("div", { className: "md:hidden fixed inset-0 z-[55] bg-black/60", onClick: () => setPhonePanel(null) }), _jsxs("aside", { ...dropProps('vault'), className: `${phonePanel === 'drawer' ? 'fixed inset-x-0 bottom-0 z-[56] h-[65dvh] rounded-t-2xl bg-zinc-900 flex' : 'hidden'} md:relative md:inset-auto md:z-auto md:h-auto md:rounded-none md:flex md:w-72 md:bg-zinc-900/50 shrink-0 border-r border-zinc-800 flex-col min-h-0 ${dropTarget === 'vault' ? 'ring-2 ring-inset ring-purple-500' : ''}`, children: [_jsxs("div", { className: "md:hidden flex items-center justify-between px-3 pt-2", children: [_jsx("span", { className: "mx-auto w-10 h-1 rounded-full bg-zinc-700" }), _jsx("button", { onClick: () => setPhonePanel(null), className: "absolute right-3 top-2 text-xs font-semibold text-zinc-400", children: "Close" })] }), dropTarget === 'vault' && (_jsx("div", { className: "absolute inset-0 z-20 bg-purple-950/70 flex items-center justify-center text-sm font-semibold pointer-events-none", children: "Drop to upload to your vault" })), _jsx("div", { className: "flex gap-1 p-2 border-b border-zinc-800", children: ['vault', 'captions'].map((d) => (_jsx("button", { onClick: () => setDrawer(d), className: `flex-1 py-1.5 rounded-lg text-xs font-semibold capitalize ${drawer === d ? 'bg-zinc-800' : 'text-zinc-400'}`, children: d === 'vault' ? 'Meme vault' : 'Captions' }, d))) }), drawer === 'vault' ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "p-2 space-y-2 border-b border-zinc-800", children: [_jsxs("div", { className: "flex gap-1.5", children: [_jsx("input", { value: vaultQ, onChange: (e) => setVaultQ(e.target.value), placeholder: "Search memes & SFX\u2026", className: "flex-1 min-w-0 bg-zinc-800 rounded-lg px-2.5 py-1.5 text-xs outline-none select-text" }), _jsxs("label", { className: "p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 cursor-pointer", title: "Upload video, GIF, PNG or audio", children: [_jsx(Upload, { className: "w-4 h-4" }), _jsx("input", { type: "file", multiple: true, accept: UPLOAD_ACCEPT, className: "hidden", onChange: (e) => { onUpload(e.target.files); e.target.value = ''; } })] })] }), _jsx("div", { className: "flex flex-wrap gap-1", children: ['All', 'Favorites', 'Clips', 'Reactions', 'Green Screens', 'Rage', 'Sound Effects', 'Anime/Gaming'].map((c) => (_jsx("button", { onClick: () => setVaultCat(c), className: `px-2 py-0.5 rounded-full text-[10px] font-semibold ${vaultCat === c ? 'bg-[#5b3bb5]' : 'bg-zinc-800 text-zinc-400'}`, children: c }, c))) })] }), _jsxs("div", { className: "flex-1 overflow-y-auto p-2 grid grid-cols-2 gap-2 content-start", children: [filteredVault.map((v) => (_jsxs("div", { onClick: () => setVaultSel(v.id === vaultSel ? null : v.id), onDoubleClick: () => placeMedia(v, 'top'), draggable: true, onDragStart: (e) => {
+                                }, title: "More tools", className: `flex items-center gap-1 px-2 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${menu?.id === 'more' ? 'bg-[#5b3bb5] text-white' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'}`, children: [_jsx(MoreHorizontal, { className: "w-3.5 h-3.5" }), " More"] }), (markIn !== null || markOut !== null) && (_jsxs("button", { onClick: () => (setMarkIn(null), setMarkOut(null)), title: "Clear the marked range", className: "text-[10px] text-amber-300 hover:text-white whitespace-nowrap px-1", children: ["Marked ", markIn !== null ? fmt(markIn) : '–', " \u2192 ", markOut !== null ? fmt(markOut) : '–', " \u2715"] }))] }), tool !== 'select' && (_jsx("span", { className: "ml-auto pl-2 text-[11px] text-amber-300 whitespace-nowrap hidden md:block", children: tool === 'blade' ? 'Click a clip to cut it · Esc to stop' : tool === 'zoom' ? 'Click the target on the canvas' : tool === 'track' ? (selOverlay ? 'Click the point to track' : 'Select an overlay first') : 'Click a colour on the overlay' }))] }), menu && (_jsxs(_Fragment, { children: [_jsx("div", { className: "fixed inset-0 z-[58]", onClick: () => setMenu(null) }), _jsx("div", { className: "fixed z-[59] w-64 bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl p-1.5 text-[12px]", style: { left: menu.x, top: menu.y }, children: menu.id === 'speed' ? (_jsxs(_Fragment, { children: [_jsx("p", { className: "px-2 py-1 text-[10px] font-bold uppercase text-zinc-500", children: selBase ? 'Selected clip' : 'Clip under the playhead' }), _jsx("div", { className: "grid grid-cols-5 gap-1 p-1", children: [0.25, 0.5, 1, 1.5, 2].map((v) => (_jsxs("button", { onClick: () => { setSpeed(v); setMenu(null); }, className: "py-1.5 rounded-md bg-zinc-800 hover:bg-[#5b3bb5] font-semibold", children: [v, "x"] }, v))) }), _jsxs("button", { onClick: () => { setSpeed('punch'); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["\u26A1 Punch speed ", _jsx("span", { className: "text-zinc-500", children: "\u00B7 fast build-up, slow-mo hit" })] })] })) : (_jsxs(_Fragment, { children: [_jsx("p", { className: "px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase text-zinc-500", children: "Mark a part of the video" }), _jsxs("button", { onClick: () => { setMarkIn(clock.current.T); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Mark start here ", _jsx("kbd", { className: "float-right text-zinc-500", children: "I" })] }), _jsxs("button", { onClick: () => { setMarkOut(clock.current.T); setMenu(null); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Mark end here ", _jsx("kbd", { className: "float-right text-zinc-500", children: "O" })] }), _jsxs("button", { onClick: () => { setMenu(null); markIn !== null && markOut !== null ? cutRange(markIn, markOut, 'Cut the marked part') : setToast('Mark a start and an end first'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: ["Cut out the marked part ", _jsx("kbd", { className: "float-right text-zinc-500", children: "X" })] }), _jsx("button", { onClick: () => { setMenu(null); keepRange(); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Keep only the marked part" }), _jsx("p", { className: "px-2 pt-2 pb-0.5 text-[10px] font-bold uppercase text-zinc-500 border-t border-zinc-800 mt-1", children: "Whole video" }), _jsx("button", { onClick: () => { setMenu(null); trimToPlayhead('start'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Delete everything before the playhead" }), _jsx("button", { onClick: () => { setMenu(null); trimToPlayhead('end'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800", children: "Delete everything after the playhead" }), _jsxs("div", { className: "flex items-center gap-2 px-2 py-1.5", children: [_jsx("button", { onClick: () => { setMenu(null); sliceAction(); }, className: "hover:underline", children: "Cut the current clip into" }), _jsx("input", { type: "number", min: 2, max: 12, value: sliceN, onChange: (e) => setSliceN(clamp(Math.round(Number(e.target.value) || 2), 2, 12)), "aria-label": "Number of parts", className: "w-12 px-1 py-0.5 rounded bg-zinc-800 text-center" }), _jsx("span", { children: "parts" })] }), _jsx("p", { className: "px-2 pt-2 pb-0.5 text-[10px] font-bold uppercase text-zinc-500 border-t border-zinc-800 mt-1", children: "Effects" }), _jsxs("button", { onClick: () => { setMenu(null); setTool('zoom'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800 flex items-center gap-1.5", children: [_jsx(ZoomIn, { className: "w-3.5 h-3.5" }), " Punch zoom ", _jsx("kbd", { className: "ml-auto text-zinc-500", children: "Z" })] }), _jsxs("button", { onClick: () => { setMenu(null); setTool('track'); }, className: "w-full text-left px-2 py-1.5 rounded-md hover:bg-zinc-800 flex items-center gap-1.5", children: [_jsx(Crosshair, { className: "w-3.5 h-3.5" }), " Make an overlay follow something ", _jsx("kbd", { className: "ml-auto text-zinc-500", children: "T" })] })] })) })] })), selInfo && (_jsxs("div", { className: "h-10 bg-zinc-950 border-b border-zinc-800 px-2 sm:px-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0", children: [_jsxs("span", { className: "flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200 whitespace-nowrap mr-1 max-w-[220px]", children: [_jsx("span", { className: `w-2.5 h-2.5 rounded-sm shrink-0 ${selInfo.color}` }), _jsx("span", { className: "truncate", children: selInfo.label }), _jsxs("span", { className: "text-zinc-500 font-mono", children: [selInfo.dur.toFixed(1), "s"] })] }), _jsxs(ToolBtn, { onClick: splitAction, title: "Split this clip at the playhead (B)", children: [_jsx(SquareSplitHorizontal, { className: "w-3.5 h-3.5" }), " Split here"] }), _jsxs(ToolBtn, { onClick: () => trimSelected('left'), title: "Delete the part of this clip before the playhead (Q)", children: [_jsx(ArrowLeftToLine, { className: "w-3.5 h-3.5" }), " Trim start"] }), _jsxs(ToolBtn, { onClick: () => trimSelected('right'), title: "Delete the part of this clip after the playhead (W)", children: ["Trim end ", _jsx(ArrowRightToLine, { className: "w-3.5 h-3.5" })] }), _jsxs(ToolBtn, { onClick: duplicateSelected, title: "Copy this clip right after itself (D)", children: [_jsx(Copy, { className: "w-3.5 h-3.5" }), " Duplicate"] }), (sel?.type === 'base' || sel?.type === 'overlay') && (_jsxs(ToolBtn, { onClick: () => setAddSheet({ mode: 'replace' }), title: "Swap this clip for another clip, video or image", children: [_jsx(Replace, { className: "w-3.5 h-3.5" }), " Replace"] })), _jsxs(ToolBtn, { onClick: deleteSelected, danger: true, disabled: sel?.type === 'base' && tl.base.length <= 1, title: "Delete this clip (Delete)", children: [_jsx(Trash2, { className: "w-3.5 h-3.5" }), " Delete"] }), _jsx("button", { onClick: () => setSel(null), className: "ml-auto pl-2 text-[11px] font-semibold text-zinc-400 hover:text-white whitespace-nowrap", children: "Done" })] })), _jsxs("div", { className: "flex-1 min-h-0 flex overflow-hidden", children: [phonePanel && _jsx("div", { className: "md:hidden fixed inset-0 z-[55] bg-black/60", onClick: () => setPhonePanel(null) }), _jsxs("aside", { ...dropProps('vault'), className: `${phonePanel === 'drawer' ? 'fixed inset-x-0 bottom-0 z-[56] h-[65dvh] rounded-t-2xl bg-zinc-900 flex' : 'hidden'} md:relative md:inset-auto md:z-auto md:h-auto md:rounded-none md:flex md:w-72 md:bg-zinc-900/50 shrink-0 border-r border-zinc-800 flex-col min-h-0 ${dropTarget === 'vault' ? 'ring-2 ring-inset ring-purple-500' : ''}`, children: [_jsxs("div", { className: "md:hidden flex items-center justify-between px-3 pt-2", children: [_jsx("span", { className: "mx-auto w-10 h-1 rounded-full bg-zinc-700" }), _jsx("button", { onClick: () => setPhonePanel(null), className: "absolute right-3 top-2 text-xs font-semibold text-zinc-400", children: "Close" })] }), dropTarget === 'vault' && (_jsx("div", { className: "absolute inset-0 z-20 bg-purple-950/70 flex items-center justify-center text-sm font-semibold pointer-events-none", children: "Drop to upload to your vault" })), _jsx("div", { className: "flex gap-1 p-2 border-b border-zinc-800", children: ['vault', 'captions'].map((d) => (_jsx("button", { onClick: () => setDrawer(d), className: `flex-1 py-1.5 rounded-lg text-xs font-semibold capitalize ${drawer === d ? 'bg-zinc-800' : 'text-zinc-400'}`, children: d === 'vault' ? 'Media vault' : 'Captions' }, d))) }), drawer === 'vault' ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "p-2 space-y-2 border-b border-zinc-800", children: [_jsxs("div", { className: "flex gap-1.5", children: [_jsx("input", { value: vaultQ, onChange: (e) => setVaultQ(e.target.value), placeholder: "Search media\u2026", className: "flex-1 min-w-0 bg-zinc-800 rounded-lg px-2.5 py-1.5 text-xs outline-none select-text" }), _jsxs("label", { className: "p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 cursor-pointer", title: "Upload video, GIF, PNG or audio", children: [_jsx(Upload, { className: "w-4 h-4" }), _jsx("input", { type: "file", multiple: true, accept: UPLOAD_ACCEPT, className: "hidden", onChange: (e) => { onUpload(e.target.files); e.target.value = ''; } })] })] }), _jsxs("div", { className: "flex flex-wrap gap-1", children: [_jsxs("select", { "aria-label": "Bin", className: "text-xs rounded bg-zinc-800 p-1", value: bin, onChange: e => setBin(e.target.value), children: [_jsx("option", { value: "", children: "All bins" }), Array.from(new Set(vault.map(v => v.bin).filter(Boolean))).map(b => _jsx("option", { children: b }, b))] }), _jsx("button", { className: "text-xs rounded bg-zinc-800 px-2", onClick: () => {
+                                                            const clips = filteredVault.filter(v => v.kind === 'video').reverse();
+                                                            const base = clips.map(v => ({ id: uid('seg'), kind: 'asset', assetId: v.id, srcIn: 0, srcOut: v.durationSec, speed: 1, preservePitch: true }));
+                                                            if (!base.length || base.length + tl.base.length > 80)
+                                                                return setToast('Choose videos that fit the remaining 80-shot capacity');
+                                                            commit({ ...tl, base: [...tl.base, ...base] });
+                                                        }, children: "Append stringout" }), ['All', 'Favorites', 'Clips', 'Reactions', 'Green Screens', 'Rage', 'Sound Effects', 'Anime/Gaming'].map((c) => (_jsx("button", { onClick: () => setVaultCat(c), className: `px-2 py-0.5 rounded-full text-[10px] font-semibold ${vaultCat === c ? 'bg-[#5b3bb5]' : 'bg-zinc-800 text-zinc-400'}`, children: c }, c)))] })] }), _jsxs("div", { className: "flex-1 overflow-y-auto p-2 grid grid-cols-2 gap-2 content-start", children: [filteredVault.map((v) => (_jsxs("div", { onClick: () => setVaultSel(v.id === vaultSel ? null : v.id), onDoubleClick: () => placeMedia(v, 'top'), draggable: true, onDragStart: (e) => {
                                                     e.dataTransfer.setData(MEDIA_DRAG_TYPE, JSON.stringify({ kind: 'vault', id: v.id }));
                                                     e.dataTransfer.effectAllowed = 'copy';
                                                 }, className: `rounded-lg bg-zinc-800/80 p-1.5 cursor-pointer border ${vaultSel === v.id ? 'border-purple-400' : 'border-transparent'}`, title: "Click to select \u00B7 drag onto the timeline \u00B7 double-click to put it on top at the playhead", children: [_jsxs("div", { className: "relative h-16 rounded-md bg-[conic-gradient(#3f3f46_25%,#27272a_0_50%,#3f3f46_0_75%,#27272a_0)] bg-[length:12px_12px] overflow-hidden flex items-center justify-center", children: [v.kind === 'audio' ? (_jsx("span", { className: "text-2xl", children: "\uD83D\uDD0A" })) : v.kind === 'video' ? (_jsx("video", { src: `${API_BASE}${v.url}#t=0.5`, muted: true, preload: "metadata", className: "max-h-full max-w-full" })) : (_jsx("img", { src: `${API_BASE}${v.url}`, alt: "", className: "max-h-full max-w-full" })), v.hotkey && _jsx("span", { className: "absolute top-1 left-1 text-[10px] font-black bg-black/70 rounded px-1", children: v.hotkey }), _jsx("button", { onClick: (e) => {
@@ -2187,7 +2917,11 @@ export const NleEditorPage = ({ clipId }) => {
                                                                     const name = window.prompt('Rename', v.name);
                                                                     if (name && name.trim())
                                                                         patchVault(v.id, { name: name.trim() });
-                                                                }, className: "w-full text-left text-[10px] px-1.5 py-0.5 rounded hover:bg-zinc-800", children: "Rename" }), _jsx("select", { value: v.category, onChange: (e) => patchVault(v.id, { category: e.target.value }), className: "w-full bg-zinc-800 rounded text-[10px] py-0.5", children: ['Reactions', 'Green Screens', 'Rage', 'Sound Effects', 'Anime/Gaming', 'Clips'].map((c) => (_jsx("option", { value: c, children: c }, c))) }), v.kind === 'video' && !v.hasAlpha && (_jsxs("button", { onClick: () => aiCutout(v), className: "w-full flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded hover:bg-zinc-800", children: [_jsx(Wand2, { className: "w-3 h-3" }), " Remove background (AI)"] })), _jsx("button", { onClick: () => deleteVaultItem(v), className: "w-full text-left text-[10px] px-1.5 py-0.5 rounded hover:bg-rose-950 text-rose-400", children: "Delete from vault" })] }))] }, v.id))), filteredVault.length === 0 && (_jsxs("label", { className: "col-span-2 m-1 flex flex-col items-center gap-1 rounded-lg border border-dashed border-zinc-700 p-4 text-center text-[11px] text-zinc-400 cursor-pointer hover:border-purple-500", children: [_jsx(Upload, { className: "w-5 h-5" }), " Upload or drop your memes, stickers, images & sounds", _jsx("input", { type: "file", multiple: true, accept: UPLOAD_ACCEPT, className: "hidden", onChange: (e) => { onUpload(e.target.files); e.target.value = ''; } })] }))] }), _jsx("p", { className: "p-2 text-[10px] text-zinc-500 border-t border-zinc-800", children: "Drag files here or onto the video \u00B7 MP4, MOV, WebM, GIF, PNG, JPG, WebP, HEIC, MP3, WAV\u2026 (max 300 MB). Transparent videos keep alpha but not audio. Keys 1\u20139 stamp favourites." })] })) : (_jsx("div", { className: "flex-1 overflow-y-auto p-2 space-y-3", children: capLib &&
+                                                                }, className: "w-full text-left text-[10px] px-1.5 py-0.5 rounded hover:bg-zinc-800", children: "Rename" }), _jsxs("button", { className: "w-full text-left text-[11px] px-2 py-1", onClick: () => {
+                                                                    const name = prompt('Move to bin (blank removes)', v.bin || '');
+                                                                    if (name !== null)
+                                                                        patchVault(v.id, { bin: name.trim() });
+                                                                }, children: ["Bin \u00B7 ", v.bin || 'Assign'] }), _jsx("select", { value: v.category, onChange: (e) => patchVault(v.id, { category: e.target.value }), className: "w-full bg-zinc-800 rounded text-[10px] py-0.5", children: ['Reactions', 'Green Screens', 'Rage', 'Sound Effects', 'Anime/Gaming', 'Clips'].map((c) => (_jsx("option", { value: c, children: c }, c))) }), v.kind === 'video' && !v.hasAlpha && (_jsxs("button", { onClick: () => aiCutout(v), className: "w-full flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded hover:bg-zinc-800", children: [_jsx(Wand2, { className: "w-3 h-3" }), " Remove background (AI)"] })), _jsx("button", { onClick: () => deleteVaultItem(v), className: "w-full text-left text-[10px] px-1.5 py-0.5 rounded hover:bg-rose-950 text-rose-400", children: "Delete from vault" })] }))] }, v.id))), filteredVault.length === 0 && (_jsxs("label", { className: "col-span-2 m-1 flex flex-col items-center gap-1 rounded-lg border border-dashed border-zinc-700 p-4 text-center text-[11px] text-zinc-400 cursor-pointer hover:border-purple-500", children: [_jsx(Upload, { className: "w-5 h-5" }), " Upload or drop your memes, stickers, images & sounds", _jsx("input", { type: "file", multiple: true, accept: UPLOAD_ACCEPT, className: "hidden", onChange: (e) => { onUpload(e.target.files); e.target.value = ''; } })] }))] }), _jsx("p", { className: "p-2 text-[10px] text-zinc-500 border-t border-zinc-800", children: "Drag files here or onto the video \u00B7 MP4, MOV, WebM, GIF, PNG, JPG, WebP, HEIC, MP3, WAV\u2026 (max 300 MB). Transparent videos keep alpha but not audio. Keys 1\u20139 stamp favourites." })] })) : (_jsx("div", { className: "flex-1 overflow-y-auto p-2 space-y-3", children: capLib &&
                                     [
                                         ['Hooks', capLib.hooks, { style: 'pill', color: '#7c3aed', size: 0.058, yFrac: 0.16, anim: 'pop' }],
                                         ['Headlines', capLib.headlines, { style: 'impact', color: '#ffffff', size: 0.085, yFrac: 0.4, anim: 'pop' }],
@@ -2196,9 +2930,103 @@ export const NleEditorPage = ({ clipId }) => {
                                                     const c = { id: uid('cap'), text, startSec: clock.current.T, endSec: Math.min(total, clock.current.T + 3), xFrac: 0.5, ...preset };
                                                     commit({ ...tl, captions: [...tl.captions, c] });
                                                     setSel({ type: 'caption', id: c.id });
-                                                }, className: "w-full text-left text-[11px] px-2 py-1.5 rounded-md bg-zinc-800/70 hover:bg-zinc-700", children: text }, text)))] }, title))) }))] }), _jsxs("main", { className: "relative flex-1 min-w-0 flex items-center justify-center p-3 pb-12 md:pb-3 bg-black/40", children: [_jsxs("div", { className: "md:hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-20 flex gap-1 p-1 rounded-xl bg-zinc-900/90 border border-zinc-800 shadow-lg", children: [_jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), className: "flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Media"] }), _jsx("button", { onClick: () => { setDrawer('vault'); setPhonePanel('drawer'); }, className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: "Vault" }), _jsx("button", { onClick: () => { setDrawer('captions'); setPhonePanel('drawer'); }, className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: "Captions" }), _jsx("button", { onClick: () => setPhonePanel('inspect'), className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: sel ? 'Edit clip' : 'Settings' })] }), _jsxs("div", { ref: previewRef, ...dropProps('canvas'), className: `relative h-full max-h-full aspect-[9/16] rounded-lg overflow-hidden shadow-2xl bg-black ${dropTarget === 'canvas' ? 'ring-4 ring-purple-500' : ''}`, children: [dropTarget === 'canvas' && (_jsxs("div", { className: "absolute inset-0 z-20 bg-purple-950/60 flex items-center justify-center text-sm font-semibold text-center px-6 pointer-events-none", children: ["Drop to add here at ", fmt(T)] })), _jsx("canvas", { ref: canvasRef, width: PW, height: PH, onClick: onCanvasClick, onPointerDown: onCanvasPointerDown, className: `absolute inset-0 w-full h-full ${tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}` }), tl.captions
+                                                }, className: "w-full text-left text-[11px] px-2 py-1.5 rounded-md bg-zinc-800/70 hover:bg-zinc-700", children: text }, text)))] }, title))) }))] }), _jsxs("main", { className: "relative flex-1 min-w-0 flex items-center justify-center p-3 pb-12 md:pb-3 bg-black/40 [container-type:size]", children: [_jsxs("div", { className: "md:hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-20 flex gap-1 p-1 rounded-xl bg-zinc-900/90 border border-zinc-800 shadow-lg", children: [_jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), className: "flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Media"] }), _jsx("button", { onClick: () => { setDrawer('vault'); setPhonePanel('drawer'); }, className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: "Vault" }), _jsx("button", { onClick: () => { setDrawer('captions'); setPhonePanel('drawer'); }, className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: "Captions" }), _jsx("button", { onClick: () => setPhonePanel('inspect'), className: "px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-zinc-800", children: sel ? 'Edit clip' : 'Settings' })] }), _jsxs("div", { ref: previewRef, ...dropProps('canvas'), style: { width: `min(100cqw, ${100 * PW / PH}cqh)`, aspectRatio: String(PW / PH) }, className: `relative rounded-lg overflow-hidden shadow-2xl bg-black ${dropTarget === 'canvas' ? 'ring-4 ring-purple-500' : ''}`, children: [dropTarget === 'canvas' && (_jsxs("div", { className: "absolute inset-0 z-20 bg-purple-950/60 flex items-center justify-center text-sm font-semibold text-center px-6 pointer-events-none", children: ["Drop to add here at ", fmt(T)] })), _jsx("canvas", { style: { filter: `url(#kfGrade) saturate(${color.saturation}) hue-rotate(${color.hue}deg) brightness(${fade})` }, ref: canvasRef, width: PW, height: PH, onClick: onCanvasClick, onPointerDown: onCanvasPointerDown, className: `absolute inset-0 w-full h-full ${tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}` }), _jsx("svg", { className: "absolute w-0 h-0", "aria-hidden": "true", children: _jsx("filter", { id: "kfGrade", colorInterpolationFilters: "sRGB", children: _jsx("feComponentTransfer", { children: channels }) }) }), safe && [5, 10].map(n => _jsx("div", { className: "absolute pointer-events-none z-10 border border-dashed border-white/70", style: { inset: n + '%' } }, n)), tl.captions
                                         .filter((c) => T >= c.startSec && T < c.endSec)
-                                        .map((c) => (_jsx("div", { className: "absolute pointer-events-none", style: { left: `${(c.xFrac ?? 0.5) * 100}%`, top: `${c.yFrac * 100}%`, transform: 'translate(-50%,-50%)' }, children: _jsx(CaptionVisual, { cue: c, frameW: previewW }) }, `${c.id}-${c.startSec}`))), sourceStatus === 'downloading' && (_jsxs("div", { className: "absolute inset-0 z-10 bg-black/70 flex flex-col items-center justify-center text-center text-xs gap-2 px-6", children: [_jsx(Loader2, { className: "w-5 h-5 animate-spin" }), _jsx("p", { className: "font-semibold", children: "Downloading the HD video for this clip\u2026" }), _jsx("p", { className: "text-zinc-400", children: "First time only (about a minute). You can already edit the timeline, captions and vault." })] })), sourceStatus === 'failed' && (_jsxs("div", { className: "absolute inset-0 z-10 bg-black/80 flex flex-col items-center justify-center text-center text-xs gap-3 px-6", children: [_jsx("p", { className: "font-semibold text-rose-300", children: meta?.source?.error || 'Couldn’t download the HD video.' }), _jsx("button", { onClick: retrySource, className: "px-3 py-1.5 rounded-lg bg-[#5b3bb5] font-semibold", children: "Retry download" })] })), busy && (_jsxs("div", { className: "absolute inset-0 bg-black/60 flex items-center justify-center text-xs gap-2", children: [_jsx(Loader2, { className: "w-4 h-4 animate-spin" }), " ", busy] }))] })] }), _jsxs("aside", { className: `${phonePanel === 'inspect' ? 'fixed inset-x-0 bottom-0 z-[56] h-[60dvh] rounded-t-2xl bg-zinc-900 block' : 'hidden'} md:block md:static md:h-auto md:rounded-none md:w-72 md:bg-zinc-900/50 shrink-0 min-h-0 border-l border-zinc-800 overflow-y-auto p-3 space-y-3 text-xs`, children: [_jsx("div", { className: "md:hidden flex justify-end -mb-1", children: _jsx("button", { onClick: () => setPhonePanel(null), className: "text-xs font-semibold text-zinc-400", children: "Close" }) }), selOverlay && kNow ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase tracking-wider text-zinc-400 text-[11px]", children: ["Overlay ", selOverlay.track - 1] }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsx("p", { className: "text-zinc-400 truncate", children: vaultById.get(selOverlay.assetId)?.name }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: autoKey, onChange: (e) => setAutoKey(e.target.checked), className: "accent-purple-500" }), "Auto-keyframe at playhead (", selOverlay.keyframes.length, " keys)"] }), _jsx(Slider, { onEnd: endLive, label: "X", value: kNow.x, min: -0.2, max: 1.2, step: 0.005, onChange: (v) => editOverlayProp(selOverlay, { x: v }) }), _jsx(Slider, { onEnd: endLive, label: "Y", value: kNow.y, min: -0.2, max: 1.2, step: 0.005, onChange: (v) => editOverlayProp(selOverlay, { y: v }) }), _jsx(Slider, { onEnd: endLive, label: "Scale", value: kNow.scale, min: 0.1, max: 4, step: 0.01, onChange: (v) => editOverlayProp(selOverlay, { scale: v }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Rotation", value: kNow.rotation, min: -180, max: 180, step: 1, onChange: (v) => editOverlayProp(selOverlay, { rotation: v }), fmtv: (v) => `${Math.round(v)}°` }), _jsx(Slider, { onEnd: endLive, label: "Opacity", value: kNow.opacity, min: 0, max: 1, step: 0.01, onChange: (v) => editOverlayProp(selOverlay, { opacity: v }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsxs("div", { className: "flex gap-1", children: [_jsx("button", { onClick: () => {
+                                        .map((c) => (_jsx("div", { className: "absolute pointer-events-none", style: { left: `${(c.xFrac ?? 0.5) * 100}%`, top: `${c.yFrac * 100}%`, transform: 'translate(-50%,-50%)' }, children: _jsx(CaptionVisual, { cue: c, frameW: previewW }) }, `${c.id}-${c.startSec}`))), sourceStatus === 'downloading' && (_jsxs("div", { className: "absolute inset-0 z-10 bg-black/70 flex flex-col items-center justify-center text-center text-xs gap-2 px-6", children: [_jsx(Loader2, { className: "w-5 h-5 animate-spin" }), _jsx("p", { className: "font-semibold", children: "Downloading the HD video for this clip\u2026" }), _jsx("p", { className: "text-zinc-400", children: "First time only (about a minute). You can already edit the timeline, captions and vault." })] })), sourceStatus === 'failed' && (_jsxs("div", { className: "absolute inset-0 z-10 bg-black/80 flex flex-col items-center justify-center text-center text-xs gap-3 px-6", children: [_jsx("p", { className: "font-semibold text-rose-300", children: meta?.source?.error || 'Couldn’t download the HD video.' }), _jsx("button", { onClick: retrySource, className: "px-3 py-1.5 rounded-lg bg-[#5b3bb5] font-semibold", children: "Retry download" })] })), busy && (_jsxs("div", { className: "absolute inset-0 bg-black/60 flex items-center justify-center text-xs gap-2", children: [_jsx(Loader2, { className: "w-4 h-4 animate-spin" }), " ", busy] }))] })] }), _jsxs("aside", { className: `${phonePanel === 'inspect' ? 'fixed inset-x-0 bottom-0 z-[56] h-[60dvh] rounded-t-2xl bg-zinc-900 block' : 'hidden'} md:block md:static md:h-auto md:rounded-none md:w-72 md:bg-zinc-900/50 shrink-0 min-h-0 border-l border-zinc-800 overflow-y-auto p-3 space-y-3 text-xs`, children: [_jsx("div", { className: "md:hidden flex justify-end -mb-1", children: _jsx("button", { onClick: () => setPhonePanel(null), className: "text-xs font-semibold text-zinc-400", children: "Close" }) }), _jsxs("div", { className: "rounded-xl bg-zinc-900 border border-zinc-700/80 overflow-hidden", children: [_jsxs("details", { className: "p-3 space-y-3", open: true, children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "Sequence & delivery" }), _jsxs("details", { className: "rounded-lg bg-zinc-950 p-2 space-y-2", children: [_jsxs("summary", { className: "cursor-pointer text-teal-200", children: ["Watermark removal \u00B7 ", tl.base.some(s => s.repairOffset !== undefined) ? 'AI repair' : tl.canvas.repair ? 'Auto fill' : tl.canvas.trim ? tl.canvas.trim.edge + ' ' + tl.canvas.trim.percent + '%' : 'Off'] }), _jsx("p", { className: "text-zinc-400", children: "Find a fixed top or bottom banner. Rebuild the background using nearby frames. The first pass can take several minutes." }), _jsx("button", { className: "w-full bg-violet-700 rounded py-2 font-semibold disabled:opacity-60", disabled: !!busy, onClick: aiRepair, children: "AI motion repair" }), _jsx("p", { className: "text-zinc-400", children: "Quick fill uses nearby pixels only." }), _jsx("button", { disabled: !!busy, className: "w-full bg-teal-700 rounded py-2 font-semibold", onClick: async () => {
+                                                            setPlaying(false);
+                                                            setBusy('Scanning for watermarks…');
+                                                            try {
+                                                                const { repair } = await apiFetch('/api/v1/clips/' + clipId + '/detect-banner', { method: 'POST' });
+                                                                if (!repair) {
+                                                                    setToast('No stable banner detected. No changes made.');
+                                                                    return;
+                                                                }
+                                                                commit({ ...tl, base: originalShots(tl), canvas: { ...tl.canvas, trim: undefined, repair } });
+                                                                setPhonePanel(null);
+                                                                setToast('Banner filled. Review before saving.');
+                                                            }
+                                                            catch (e) {
+                                                                setToast(e.message);
+                                                            }
+                                                            finally {
+                                                                setBusy(null);
+                                                            }
+                                                        }, children: busy ? 'Please wait…' : 'Quick auto fill' }), _jsx("p", { className: "text-zinc-400", children: "Original video only. For a manual crop, choose an edge below." }), _jsxs("div", { className: "flex gap-2", children: [_jsx("button", { className: "rounded bg-teal-700 py-2 flex-1", onClick: () => commit({ ...tl, base: originalShots(tl), canvas: { ...tl.canvas, repair: undefined, trim: { edge: 'top', percent: 8 } } }), children: "Lightstream \u00B7 top 8%" }), _jsx("button", { className: "rounded bg-zinc-800 p-2", onClick: () => commit({ ...tl, base: originalShots(tl), canvas: { ...tl.canvas, repair: undefined, trim: undefined } }), children: "Off" })] }), _jsxs("select", { className: "bg-zinc-800 p-2 rounded w-full", "aria-label": "Watermark edge", value: tl.canvas.trim?.edge ?? '', onChange: e => commit({ ...tl, base: originalShots(tl), canvas: { ...tl.canvas, repair: undefined, trim: { edge: e.target.value, percent: tl.canvas.trim?.percent ?? 8 } } }), children: [_jsx("option", { value: "", disabled: true, children: "Choose edge" }), ['top', 'bottom', 'left', 'right'].map(edge => _jsxs("option", { value: edge, children: ["Crop ", edge] }, edge))] }), tl.canvas.trim && _jsx(Slider, { onEnd: endLive, label: "Crop %", min: 1, max: 30, step: 1, value: tl.canvas.trim.percent, onChange: percent => live({ ...tl, canvas: { ...tl.canvas, repair: undefined, trim: { edge: tl.canvas.trim.edge, percent } } }) })] }), _jsxs("div", { className: "flex gap-1", children: [_jsx("select", { "aria-label": "Frame size", className: "bg-zinc-800 rounded p-1.5 min-w-0 flex-1", value: tl.width + 'x' + tl.height, onChange: e => {
+                                                            const [width, height] = e.target.value.split('x').map(Number);
+                                                            commit({ ...tl, width, height });
+                                                        }, children: frames.map(([ratio, x, y]) => _jsxs("option", { value: x + 'x' + y, children: [ratio, " \u00B7 ", x, "\u00D7", y] }, x + 'x' + y)) }), _jsx("select", { "aria-label": "Frame rate", className: "bg-zinc-800 rounded p-1.5", value: tl.fps, onChange: e => commit({ ...tl, fps: Number(e.target.value) }), children: [24, 25, 30, 50, 60].map(f => _jsxs("option", { value: f, children: [f, " fps"] }, f)) })] }), _jsxs("div", { className: "flex gap-2 items-center justify-between", children: [_jsx("select", { "aria-label": "Edit stage", className: "rounded bg-zinc-800 p-1.5", value: tl.stage || 'Assembly', onChange: e => commit({ ...tl, stage: e.target.value }), children: ['Assembly', 'Rough cut', 'Fine cut', 'Picture lock'].map(s => _jsx("option", { children: s }, s)) }), _jsxs("label", { children: [_jsx("input", { type: "checkbox", checked: safe, onChange: () => setSafe(!safe) }), " Safe margins"] })] }), _jsxs("div", { className: "flex gap-1", children: [_jsx("button", { className: "bg-violet-800 rounded-lg py-2 flex-1", onClick: () => setAddSheet({ mode: 'insert' }), children: "+ A-roll" }), _jsx("button", { className: "bg-violet-800 rounded-lg py-2 flex-1", onClick: () => setAddSheet({ mode: 'broll' }), children: "+ B-roll" })] }), _jsx("button", { className: "w-full rounded py-2 bg-zinc-800", onClick: () => renderNested(false), children: "Nest entire timeline" }), (selBase?.assetId || selOverlay?.assetId) && vaultById.get(selBase?.assetId || selOverlay?.assetId || '')?.tags.includes('compound') &&
+                                                _jsx("button", { className: "w-full rounded py-2 bg-violet-800", onClick: () => openNested(selBase?.assetId || selOverlay.assetId), children: "Open nested timeline" }), _jsx("button", { className: "w-full rounded-lg py-2 bg-zinc-800 disabled:opacity-50", disabled: encoding || !meta.source?.url, onClick: async () => {
+                                                    setPlaying(false);
+                                                    if (proxy)
+                                                        return setProxy('');
+                                                    setEncoding(true);
+                                                    try {
+                                                        const result = await apiFetch('/api/v1/clips/' + clipId + '/proxy', { method: 'POST' });
+                                                        setProxy(result.url);
+                                                    }
+                                                    catch (e) {
+                                                        setToast(e.message);
+                                                    }
+                                                    finally {
+                                                        setEncoding(false);
+                                                    }
+                                                }, children: encoding ? 'Building proxy…' : proxy ? 'Proxy active · Switch to original' : 'Build / use 640 px proxy' }), _jsx("button", { className: "text-violet-300", onClick: () => {
+                                                    const startSec = Math.min(clock.current.T, Math.max(0, total - 0.5));
+                                                    const c = { id: uid('title'), text: 'Name · Title', style: 'pill', color: '#5b3bb5', size: 0.048, yFrac: 0.8, xFrac: 0.5, anim: 'slide', startSec, endSec: Math.min(startSec + 3, total) };
+                                                    commit({ ...tl, captions: [...tl.captions, c] });
+                                                    setSel({ type: 'caption', id: c.id });
+                                                }, children: "+ Lower third" }), Array.from(new Set([...tl.base, ...tl.audio, ...tl.overlays].map(x => x.assetId).filter((id) => !!id && !vaultById.has(id)))).map(id => _jsxs("select", { className: "w-full bg-zinc-800", value: "", onChange: e => {
+                                                    const replacement = e.target.value;
+                                                    const swap = (x) => x.assetId === id ? { ...x, assetId: replacement } : x;
+                                                    commit({ ...tl, base: tl.base.map(swap), audio: tl.audio.map(swap), overlays: tl.overlays.map(swap) });
+                                                }, children: [_jsxs("option", { value: "", children: ["Relink missing ", id] }), vault.filter(v => (!tl.audio.some(x => x.assetId === id) || v.hasAudio) && (![...tl.base, ...tl.overlays].some(x => x.assetId === id) || v.kind !== 'audio')).map(v => _jsx("option", { value: v.id, children: v.name }, v.id))] }, id)), _jsx("p", { className: "text-[11px] text-zinc-400", children: "Proxy affects source playback only. Export uses original media." })] }), _jsxs("details", { className: "border-t border-zinc-700 p-3 space-y-3", children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "RAW development" }), _jsxs("p", { className: "text-zinc-400", children: ["CinemaDNG or matching camera RAW frames in filename order at ", tl.fps, " fps. Files upload when selected."] }), _jsxs("label", { children: ["White balance ", _jsx("select", { value: raw.wb, className: "bg-zinc-800 p-1", onChange: e => setRaw({ ...raw, wb: e.target.value }), children: ['camera', 'daylight', 'auto'].map(k => _jsx("option", { children: k }, k)) })] }), ['ev', 'red', 'green', 'blue'].map(k => _jsx(Slider, { label: k, min: k === 'ev' ? -5 : 0.25, max: k === 'ev' ? 5 : 4, value: raw[k], step: 0.05, onChange: v => setRaw({ ...raw, [k]: v }) }, k)), _jsxs("label", { className: "block", children: [_jsx("input", { type: "checkbox", checked: raw.recovery, onChange: e => setRaw({ ...raw, recovery: e.target.checked }) }), " Blend highlights"] }), _jsxs("label", { className: "block", children: [_jsx("input", { type: "checkbox", checked: raw.half, onChange: e => setRaw({ ...raw, half: e.target.checked }) }), " Half-size development"] }), _jsx("input", { type: "file", "aria-label": "Develop RAW frames", multiple: true, accept: ".dng,.nef,.arw,.cr2,.cr3,.raf,.rw2,.orf", className: "w-full text-xs", onChange: e => { void develop(Array.from(e.target.files || [])); e.target.value = ''; } }), _jsx("p", { className: "text-zinc-400", children: "ProRes 422 HQ master for export, H.264 for preview. Reimport to change development. Keep your camera originals." })] }), _jsxs("details", { className: "border-t border-zinc-700 p-3 space-y-3", children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "Sync & multicam" }), _jsx("p", { className: "text-zinc-400", children: "Align to the first source shot. Positive offset skips the beginning of the recording." }), _jsxs("select", { "aria-label": "Recording", className: "w-full rounded p-2 bg-zinc-800", value: angleId, onChange: e => { setAngleId(e.target.value); setOffset(tl.angles?.find(a => a.assetId === e.target.value)?.offset || 0); }, children: [_jsx("option", { value: "", children: "Select vault recording" }), vault.filter(v => ['video', 'audio'].includes(v.kind)).map(v => _jsx("option", { value: v.id, children: v.name }, v.id))] }), angleId && _jsxs(_Fragment, { children: [_jsxs("label", { children: ["Offset in seconds ", _jsx("input", { type: "number", step: "0.02", className: "w-20 p-1 bg-zinc-800", value: offset, onChange: e => setOffset(Number(e.target.value)) })] }), _jsx("button", { className: "text-violet-300 block", onClick: async () => {
+                                                            if (tl.base[0].kind !== 'source' || tl.base[0].speed !== 1)
+                                                                return setToast('Start with a normal-speed source shot');
+                                                            try {
+                                                                const result = await apiFetch('/api/v1/clips/' + clipId + '/sync', { method: 'POST', body: JSON.stringify({ assetId: angleId, start: tl.base[0].srcIn }) });
+                                                                setOffset(result.offset);
+                                                                setToast('Waveform match ' + Math.round(100 * result.score) + '% · Review before applying');
+                                                            }
+                                                            catch (e) {
+                                                                setToast(e.message);
+                                                            }
+                                                        }, children: "Match waveform \u00B7 \u00B120 s" }), vaultById.get(angleId)?.kind === 'video' && _jsx("button", { className: "rounded p-1.5 bg-zinc-800", onClick: () => {
+                                                            const angles = [...(tl.angles || []).filter(a => a.assetId !== angleId), { assetId: angleId, offset }];
+                                                            if (angles.length <= 8)
+                                                                commit({ ...tl, angles });
+                                                            else
+                                                                setToast('Up to 8 angles');
+                                                        }, children: "Add / update angle" }), vaultById.get(angleId)?.hasAudio && _jsx("button", { className: "block text-violet-300", onClick: () => {
+                                                            const start = Math.max(0, -offset), end = Math.min(total, vaultById.get(angleId).durationSec - offset);
+                                                            if (end <= start)
+                                                                return setToast('No overlap');
+                                                            ensureAudio(angleId);
+                                                            commit({ ...tl, audio: [...tl.audio, { id: uid('mic'), assetId: angleId, assetIn: Math.max(0, offset), start, end, track: firstFreeTrack(tl.audio, start, end), gainDb: 0 }] });
+                                                        }, children: "Add aligned audio" })] }), !!tl.angles?.length && _jsxs(_Fragment, { children: [_jsx("p", { children: "Switch from playhead to end \u00B7 keep A1" }), _jsx("button", { className: "rounded p-2 bg-zinc-800", onClick: () => switchAngle(''), children: "A-roll" }), tl.angles.map((a, i) => _jsxs("div", { className: "flex gap-1", children: [_jsxs("button", { className: "rounded p-2 bg-violet-800 truncate flex-1", onClick: () => switchAngle(a.assetId, a.offset), children: ["Cam ", i + 2, " \u00B7 ", vaultById.get(a.assetId)?.name] }), _jsx("button", { "aria-label": "Remove angle", onClick: () => commit({ ...tl, angles: tl.angles?.filter(v => v !== a) }), children: "\u00D7" })] }, a.assetId))] })] }), _jsxs("details", { className: "border-t border-zinc-700 p-3 space-y-3", children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "Color correction & grading" }), _jsx(Scope, { canvas: canvasRef, time: T, color: color }), _jsx("p", { className: "text-zinc-400", children: "Correction \u00B7 Balance the whole sequence" }), ['exposure', 'contrast', 'warmth'].map(k => _jsx(Slider, { label: k, value: color[k], min: k === 'contrast' ? 0.5 : -1, max: k === 'contrast' ? 1.5 : 1, step: 0.01, onChange: v => live({ ...tl, color: { ...color, [k]: v } }), onEnd: endLive }, k)), _jsx("p", { className: "text-zinc-400", children: "Grade \u00B7 Creative look" }), _jsx("div", { className: "flex flex-wrap gap-1", children: [['Natural', 1, 0], ['Mono', 0, 0], ['Punch', 1.35, -6], ['Muted', 0.65, 9]].map(([label, saturation, hue]) => _jsx("button", { className: "rounded bg-zinc-800 px-2 py-1", onClick: () => commit({ ...tl, color: { ...color, saturation, hue } }), children: label }, label)) }), _jsx(Slider, { label: "Saturation", min: 0, max: 2, step: 0.01, value: color.saturation, onChange: v => live({ ...tl, color: { ...color, saturation: v } }), onEnd: endLive }), _jsx(Slider, { label: "Hue \u00B0", min: -180, max: 180, step: 1, value: color.hue, onChange: v => live({ ...tl, color: { ...color, hue: v } }), onEnd: endLive }), _jsxs("label", { className: "block", children: ["3D LUT \u00B7 export only", _jsx("input", { type: "file", accept: ".cube", className: "block w-full text-[11px]", onChange: async (e) => {
+                                                            const file = e.target.files?.[0];
+                                                            if (!file)
+                                                                return;
+                                                            if (file.size > 400000)
+                                                                return setToast('Use a .cube file up to 400 KB and 17 grid points');
+                                                            const cube = await file.text();
+                                                            commit({ ...tl, lut: { name: file.name, cube } });
+                                                        } })] }), tl.lut && _jsxs("button", { className: "block text-violet-300", onClick: () => commit({ ...tl, lut: undefined }), children: [tl.lut.name, " \u00D7"] }), _jsx("button", { className: "text-violet-300", onClick: () => commit({ ...tl, color: undefined, lut: undefined }), children: "Reset color" })] }), _jsxs("details", { className: "border-t border-zinc-700 p-3 space-y-3", children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "Audio mastering \u00B7 Export" }), ['bass', 'treble', 'volume'].map(k => _jsx(Slider, { label: k + ' dB', min: k === 'volume' ? -40 : -12, max: k === 'volume' ? 6 : 12, step: 0.5, value: mix[k], onChange: v => live({ ...tl, mix: { ...mix, [k]: v } }), onEnd: endLive }, k)), ['compressor', 'denoise'].map(k => _jsxs("label", { className: "block capitalize", children: [_jsx("input", { type: "checkbox", checked: mix[k], onChange: e => commit({ ...tl, mix: { ...mix, [k]: e.target.checked } }) }), " ", k] }, k)), _jsxs("label", { className: "flex justify-between items-center", children: ["Loudness target", _jsx("select", { className: "rounded p-1 bg-zinc-800", value: mix.lufs, onChange: e => commit({ ...tl, mix: { ...mix, lufs: Number(e.target.value) } }), children: [0, -14, -16, -18, -23].map(v => _jsx("option", { value: v, children: v ? v + ' LUFS' : 'Off' }, v)) })] }), _jsx("p", { className: "text-zinc-400", children: "Single-pass loudness before final volume and peak limiting. Preview plays the unmastered mix." }), _jsx("button", { className: "text-violet-300", onClick: () => commit({ ...tl, mix: undefined }), children: "Reset mastering" })] }), _jsxs("details", { className: "border-t border-zinc-700 p-3 space-y-3", children: [_jsx("summary", { className: "cursor-pointer font-bold text-violet-200", children: "Encoding & exchange" }), _jsx("p", { className: "text-zinc-400", children: "MP4 \u00B7 H.264 \u00B7 8-bit 4:2:0 \u00B7 AAC" }), _jsxs("select", { "aria-label": "Rate control", className: "w-full p-2 rounded bg-zinc-800", value: output.rate, onChange: e => commit({ ...tl, output: { ...output, rate: e.target.value } }), children: [_jsx("option", { value: "auto", children: "Automatic bitrate" }), _jsx("option", { value: "vbr", children: "Variable bitrate" }), _jsx("option", { value: "cbr", children: "Constant bitrate" })] }), output.rate !== 'auto' && _jsx(Slider, { label: "Video Mbps", value: output.mbps, min: 1, max: 100, step: 1, onChange: v => live({ ...tl, output: { ...output, mbps: v } }), onEnd: endLive }), ['fadeIn', 'fadeOut'].map(k => _jsx(Slider, { label: k === 'fadeIn' ? 'Fade from black · s' : 'Fade to black · s', min: 0, max: 5, step: 0.05, value: output[k], onChange: v => live({ ...tl, output: { ...output, [k]: v } }), onEnd: endLive }, k)), _jsxs("label", { className: "block", children: [_jsx("input", { type: "checkbox", checked: output.blend, onChange: e => commit({ ...tl, output: { ...output, flow: false, blend: e.target.checked } }) }), " Blend slow-motion frames on export"] }), _jsxs("label", { className: "block", children: [_jsx("input", { type: "checkbox", checked: !!output.flow, onChange: e => commit({ ...tl, output: { ...output, blend: false, flow: e.target.checked } }) }), " Optical flow \u00B7 slow shots over 0.5 s"] }), _jsxs("label", { className: "block", children: [_jsx("input", { type: "checkbox", checked: !!output.rec709, onChange: e => commit({ ...tl, output: { ...output, rec709: e.target.checked } }) }), " Rec.709 matrix and SDR tags"] }), _jsx("button", { className: "text-violet-300", onClick: async () => {
+                                                    if (!(await save()))
+                                                        return;
+                                                    setBusy('Creating compound snapshot…');
+                                                    try {
+                                                        const { item } = await apiFetch('/api/v1/clips/' + clipId + '/delivery/compound', { method: 'POST' });
+                                                        setVault(items => [item, ...items]);
+                                                        setToast('Rendered compound added to Media vault → Clips');
+                                                    }
+                                                    catch (e) {
+                                                        setToast(e.message);
+                                                    }
+                                                    finally {
+                                                        setBusy(null);
+                                                    }
+                                                }, children: "Render sequence as vault clip" }), _jsx("p", { children: "Additional file \u00B7 original media" }), _jsxs("select", { className: "w-full rounded bg-zinc-800 p-2", "aria-label": "Additional file", value: delivery, onChange: e => setDelivery(e.target.value), children: [_jsx("option", { value: "hevc", children: "HEVC \u00B7 10-bit MP4" }), _jsx("option", { value: "mkv", children: "H.264 \u00B7 MKV" }), _jsx("option", { value: "prores", children: "ProRes 422 HQ \u00B7 MOV" }), _jsx("option", { value: "dnxhr", children: "DNxHR HQ \u00B7 MOV" }), _jsx("option", { value: "exchange", children: "Editing package \u00B7 FCPXML + OTIO + XML" }), _jsx("option", { value: "aaf", children: "AAF \u00B7 two embedded stereo stems" }), _jsx("option", { value: "a1", children: "A1 only \u00B7 WAV" }), _jsx("option", { value: "fx", children: "A2\u20134 only \u00B7 WAV" })] }), _jsx("button", { className: "w-full rounded p-2 bg-violet-700", disabled: !!parents.length, onClick: deliver, children: "Render and download copy" }), download && _jsxs("div", { className: "p-2 bg-emerald-950 rounded flex gap-2 items-center", children: [_jsxs("a", { className: "flex-1 break-all text-emerald-200 underline", href: download.url, download: download.name, children: ["Download again \u00B7 ", download.name, " (", (download.size / 1048576).toFixed(1), " MB)"] }), _jsx("button", { onClick: () => setDownload(null), "aria-label": "Dismiss download", children: "\u2715" })] }), !!parents.length && _jsx("p", { children: "Apply to parent before delivery." }), delivery === 'exchange' && _jsx("p", { children: "Includes full referenced media, an editable OTIO timeline and a ProRes master with cuts for Final Cut and Premiere. Large download. Extract before importing." }), _jsx("p", { className: "text-zinc-400", children: "Bitrate controls apply to H.264. WAV tracks are pre-master. Large files need extra memory." }), _jsxs("div", { className: "flex gap-2 text-violet-300", children: [_jsx("button", { onClick: () => downloadEdit(false), children: "Timeline JSON" }), _jsx("button", { disabled: tl.base.some(s => s.kind === 'freeze' || s.speed !== 1 || !!s.endSpeed), className: "disabled:opacity-40", onClick: () => downloadEdit(true), children: "Cuts EDL" }), _jsx("button", { disabled: tl.base.some(s => s.kind === 'freeze' || s.speed !== 1 || !!s.endSpeed), className: "disabled:opacity-40", onClick: () => downloadEdit(false, true), children: "XML" })] }), _jsx("p", { className: "text-zinc-400", children: "EDL and offline XML include normal-speed V1 cuts only. Relink media after import. JSON references media by ID." })] })] }), selOverlay && kNow ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase tracking-wider text-zinc-400 text-[11px]", children: [selOverlay.fullFrame ? "B-roll" : "Overlay", " ", selOverlay.track - 1] }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), vaultById.get(selOverlay.assetId)?.kind === 'video' &&
+                                        _jsxs("button", { className: "rounded bg-teal-700 w-full py-3 flex items-center justify-center gap-2 font-semibold", onClick: () => { setPlaying(false); setAutoTrack(true); }, children: [_jsx(Crosshair, { className: "w-4 h-4" }), "Tap to track"] }), _jsxs("button", { className: "rounded bg-violet-700 w-full py-2", onClick: () => { setPlaying(false); setTracing(true); }, children: ["Rotoscope \u00B7 ", selOverlay.roto ? 'Edit path' : 'Trace subject'] }), selOverlay.roto && _jsx("button", { onClick: () => patchOverlay(selOverlay.id, { roto: undefined }), children: "Remove traced mask" }), _jsxs("select", { "aria-label": "Overlay mask", className: "w-full bg-zinc-800 rounded p-2", value: selOverlay.mask || '', onChange: e => patchOverlay(selOverlay.id, { mask: (e.target.value || undefined) }), children: [_jsx("option", { value: "", children: "No mask" }), _jsx("option", { value: "ellipse", children: "Ellipse mask" }), _jsx("option", { value: "rectangle", children: "Rectangle mask" })] }), _jsx("p", { className: "text-zinc-400 truncate", children: vaultById.get(selOverlay.assetId)?.name }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: autoKey, onChange: (e) => setAutoKey(e.target.checked), className: "accent-purple-500" }), "Auto-keyframe at playhead (", selOverlay.keyframes.length, " keys)"] }), _jsx(Slider, { onEnd: endLive, label: "X", value: kNow.x, min: -0.2, max: 1.2, step: 0.005, onChange: (v) => editOverlayProp(selOverlay, { x: v }) }), _jsx(Slider, { onEnd: endLive, label: "Y", value: kNow.y, min: -0.2, max: 1.2, step: 0.005, onChange: (v) => editOverlayProp(selOverlay, { y: v }) }), _jsx(Slider, { onEnd: endLive, label: "Scale", value: kNow.scale, min: 0.1, max: 4, step: 0.01, onChange: (v) => editOverlayProp(selOverlay, { scale: v }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Rotation", value: kNow.rotation, min: -180, max: 180, step: 1, onChange: (v) => editOverlayProp(selOverlay, { rotation: v }), fmtv: (v) => `${Math.round(v)}°` }), _jsx(Slider, { onEnd: endLive, label: "Opacity", value: kNow.opacity, min: 0, max: 1, step: 0.01, onChange: (v) => editOverlayProp(selOverlay, { opacity: v }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsxs("div", { className: "flex gap-1", children: [_jsx("button", { onClick: () => {
                                                     const local = T - selOverlay.start;
                                                     const keys = selOverlay.keyframes.filter((k) => Math.abs(k.t - local) >= 0.04);
                                                     if (keys.length && keys.length < selOverlay.keyframes.length)
@@ -2215,7 +3043,14 @@ export const NleEditorPage = ({ clipId }) => {
                                                     keyframes: selOverlay.keyframes.map((k) => ({ ...k, x: 0.5, y: 0.5, scale: 1, rotation: 0, opacity: 0.35 })),
                                                 }), className: "w-full py-1 rounded bg-zinc-800 text-[10px] font-semibold", children: "\uD83D\uDC7B Ghost flashback (35% full-screen)" }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: !!selOverlay.fullFrame, onChange: (e) => patchOverlay(selOverlay.id, { fullFrame: e.target.checked }), className: "accent-purple-500" }), " Fill canvas"] })] }), _jsxs("div", { className: "space-y-1.5 border-t border-zinc-800 pt-2", children: [_jsxs("label", { className: "flex items-center gap-2 text-[11px] font-semibold", children: [_jsx("input", { type: "checkbox", checked: !!selOverlay.chroma?.enabled, onChange: (e) => patchOverlay(selOverlay.id, {
                                                             chroma: { color: '#00FF00', similarity: 0.4, smoothness: 0.2, spill: 0.6, ...(selOverlay.chroma || {}), enabled: e.target.checked },
-                                                        }), className: "accent-purple-500" }), "Chroma key"] }), selOverlay.chroma?.enabled && (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center gap-2", children: [_jsx("input", { type: "color", value: selOverlay.chroma.color.toLowerCase(), onChange: (e) => patchOverlay(selOverlay.id, { chroma: { ...selOverlay.chroma, color: e.target.value.toUpperCase() } }), className: "w-8 h-6 bg-transparent" }), _jsx("button", { onClick: () => setTool('pick'), className: "px-2 py-1 rounded bg-zinc-800 text-[10px]", children: "Pick from video" }), _jsx("button", { onClick: () => patchOverlay(selOverlay.id, { chroma: { ...selOverlay.chroma, color: '#0000FF' } }), className: "px-2 py-1 rounded bg-zinc-800 text-[10px]", children: "Blue" })] }), ['similarity', 'smoothness', 'spill'].map((f) => (_jsx(Slider, { onEnd: endLive, label: f === 'spill' ? 'Spill suppression' : f === 'smoothness' ? 'Edge feather' : 'Tolerance', value: selOverlay.chroma[f], min: 0, max: 1, step: 0.01, onChange: (v) => live({ ...tl, overlays: tl.overlays.map((o) => (o.id === selOverlay.id ? { ...o, chroma: { ...o.chroma, [f]: v } } : o)) }) }, f)))] }))] }), _jsx("p", { className: "text-[10px] text-zinc-500", children: "Drag on the canvas to move \u00B7 Track (T) pins it to a moving target" })] })) : selAudio ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: ["Sound ", selAudio.track - 1] }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsx("p", { className: "text-zinc-400", children: vaultById.get(selAudio.assetId)?.name }), _jsx("p", { className: "text-[10px] text-zinc-500", children: "Normalised to \u22123 dB peak; gain is applied on top." }), _jsx(Slider, { onEnd: endLive, label: "Gain", value: selAudio.gainDb, min: -24, max: 6, step: 0.5, onChange: (v) => live({ ...tl, audio: tl.audio.map((a) => (a.id === selAudio.id ? { ...a, gainDb: v } : a)) }), fmtv: (v) => `${v > 0 ? '+' : ''}${v} dB` })] })) : selBase ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: ["Main video \u00B7 ", selBase.kind === 'freeze' ? 'Freeze frame' : selBase.kind === 'asset' ? 'Inserted clip' : 'Gameplay'] }), _jsx("button", { onClick: deleteSelected, disabled: tl.base.length <= 1, className: "p-1 rounded hover:bg-rose-950 text-rose-400 disabled:opacity-30", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsxs("p", { className: "text-zinc-400", children: [segDur(selBase).toFixed(2), " s on the timeline"] }), tl.base.findIndex((s) => s.id === selBase.id) > 0 && (_jsxs("div", { className: "space-y-1", children: [_jsx("span", { className: "text-[10px] font-bold uppercase text-zinc-500", children: "Transition into this clip" }), _jsx("div", { className: "grid grid-cols-5 gap-1", children: ['none', 'flash', 'zoom', 'whip', 'glitch'].map((t) => (_jsx("button", { onClick: () => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, transitionIn: t } : s)) }), className: `py-1 rounded text-[10px] capitalize ${(selBase.transitionIn || 'none') === t ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: t }, t))) })] })), selBase.kind !== 'freeze' && (_jsxs(_Fragment, { children: [_jsx(Slider, { onEnd: endLive, label: "Speed", value: selBase.speed, min: 0.25, max: 4, step: 0.05, onChange: (v) => live({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, speed: v } : s)) }), fmtv: (v) => `${v.toFixed(2)}x` }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: selBase.preservePitch, onChange: (e) => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, preservePitch: e.target.checked } : s)) }), className: "accent-purple-500" }), " Preserve pitch"] }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: !!selBase.muted, onChange: (e) => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, muted: e.target.checked } : s)) }), className: "accent-purple-500" }), " Mute segment"] })] })), selBase.kind === 'freeze' && (_jsx(Slider, { onEnd: endLive, label: "Hold", value: selBase.freezeDur || 1, min: 0.1, max: 10, step: 0.05, onChange: (v) => live({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, freezeDur: v } : s)) }), fmtv: (v) => `${v.toFixed(2)} s` }))] })) : selCap ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: "Caption" }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsx("textarea", { rows: 2, value: selCap.text, onChange: (e) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, text: e.target.value } : c)) }), onBlur: endLive, className: "w-full rounded-lg bg-zinc-800 px-2 py-1.5 outline-none select-text" }), _jsx("div", { className: "grid grid-cols-4 gap-1", children: ['impact', 'pill', 'meme', 'neon', 'outline', 'sticker', 'score'].map((s) => (_jsx("button", { onClick: () => commit({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, style: s } : c)) }), className: `py-1 rounded text-[10px] capitalize ${selCap.style === s ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: s }, s))) }), _jsx(Slider, { onEnd: endLive, label: "Size", value: selCap.size, min: 0.03, max: 0.25, step: 0.005, onChange: (v) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, size: v } : c)) }) }), _jsx(Slider, { onEnd: endLive, label: "Y position", value: selCap.yFrac, min: 0.03, max: 0.97, step: 0.005, onChange: (v) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, yFrac: v } : c)) }) }), _jsx("div", { className: "grid grid-cols-4 gap-1", children: ['pop', 'shake', 'slide', 'none'].map((a) => (_jsx("button", { onClick: () => commit({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, anim: a } : c)) }), className: `py-1 rounded text-[10px] capitalize ${selCap.anim === a ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: a }, a))) })] })) : (_jsxs(_Fragment, { children: [_jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: "Canvas \u00B7 9:16" }), _jsx("div", { className: "grid grid-cols-2 gap-1", children: ['pillarbox', 'fill'].map((m) => (_jsx("button", { onClick: () => commit({ ...tl, canvas: { ...tl.canvas, mode: m } }), className: `py-1.5 rounded text-[11px] font-semibold ${tl.canvas.mode === m ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: m === 'pillarbox' ? 'Blurred pillarbox' : 'Fill (crop)' }, m))) }), tl.canvas.mode === 'pillarbox' ? (_jsxs(_Fragment, { children: [_jsx(Slider, { onEnd: endLive, label: "Background blur", value: tl.canvas.blur, min: 25, max: 50, step: 1, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, blur: v } }), fmtv: (v) => `${v}px` }), _jsx(Slider, { onEnd: endLive, label: "Background brightness", value: tl.canvas.dim, min: 0.3, max: 1, step: 0.01, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, dim: v } }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Foreground size", value: tl.canvas.fgScale, min: 0.6, max: 2, step: 0.01, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fgScale: v } }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Foreground position", value: tl.canvas.fgY, min: 0.2, max: 0.8, step: 0.005, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fgY: v } }) })] })) : (_jsx(Slider, { onEnd: endLive, label: "Crop position", value: tl.canvas.fillX, min: 0, max: 1, step: 0.005, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fillX: v } }) })), _jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px] pt-2 border-t border-zinc-800", children: "Audio" }), _jsx(Slider, { onEnd: endLive, label: "Gameplay volume", value: tl.baseAudio.gainDb, min: -24, max: 6, step: 0.5, onChange: (v) => live({ ...tl, baseAudio: { ...tl.baseAudio, gainDb: v } }), fmtv: (v) => `${v} dB` }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: tl.baseAudio.duck, onChange: (e) => commit({ ...tl, baseAudio: { ...tl.baseAudio, duck: e.target.checked } }), className: "accent-purple-500" }), " Auto-duck gameplay under SFX"] }), tl.baseAudio.duck && _jsx(Slider, { onEnd: endLive, label: "Duck amount", value: tl.baseAudio.duckDb, min: -30, max: -3, step: 1, onChange: (v) => live({ ...tl, baseAudio: { ...tl.baseAudio, duckDb: v } }), fmtv: (v) => `${v} dB` }), tl.camera.length > 0 && (_jsx("button", { onClick: () => commit({ ...tl, camera: [] }), className: "w-full py-1 rounded bg-zinc-800 text-[10px] font-semibold", children: "Remove all punch zooms" })), _jsx("p", { className: "text-[10px] text-zinc-500 pt-2", children: "Select a clip on the timeline or an overlay on the canvas to edit it." })] }))] })] }), _jsxs("section", { style: { height: tlHeight }, className: "relative shrink-0 bg-zinc-900 border-t border-zinc-800 flex flex-col min-h-0", children: [_jsx("div", { onPointerDown: startTlResize, onDoubleClick: () => setTlHeight(clampTlHeight(TL_DEFAULT)), role: "separator", "aria-orientation": "horizontal", "aria-label": "Resize timeline", title: "Drag to resize the timeline \u00B7 double-click to reset", className: `absolute -top-1.5 left-0 right-0 h-3 z-40 cursor-row-resize group flex items-center justify-center ${resizingTl ? 'bg-purple-500/20' : ''}`, children: _jsx("div", { className: `h-1 w-12 rounded-full transition-colors ${resizingTl ? 'bg-purple-400' : 'bg-zinc-600 group-hover:bg-purple-400'}` }) }), _jsxs("div", { className: "flex items-center gap-3 px-3 py-1.5", children: [_jsx("button", { onClick: togglePlay, className: "p-1.5 rounded-full bg-white text-black", "aria-label": playing ? 'Pause' : 'Play', children: playing ? _jsx(Pause, { className: "w-4 h-4" }) : _jsx(Play, { className: "w-4 h-4" }) }), _jsxs("span", { className: "text-xs font-mono text-zinc-400 tabular-nums", children: [fmt(T), " / ", fmt(total)] }), _jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), className: "hidden sm:flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold", title: "Add media at the playhead (A)", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Add"] }), _jsxs("div", { className: "ml-auto flex items-center gap-2 text-[10px] text-zinc-500", children: [_jsxs("button", { onClick: () => setSnap((v) => !v), title: snap ? 'Snapping on: edges stick to the playhead and other clips' : 'Snapping off', className: `flex items-center gap-1 px-2 py-1 rounded-md font-semibold ${snap ? 'bg-[#5b3bb5]/30 text-purple-200' : 'bg-zinc-800 text-zinc-500'}`, children: [_jsx(Magnet, { className: "w-3.5 h-3.5" }), " Snap"] }), "Zoom", _jsx("input", { type: "range", min: 15, max: 160, value: pxPerSec, onChange: (e) => setPxPerSec(Number(e.target.value)), className: "w-28 accent-purple-500" })] })] }), _jsx("div", { ref: tlScroll, onPointerMove: (e) => tool === 'blade' && setBladeT(snapTo(timeFromX(e.clientX), snapPoints()).t), onPointerLeave: () => setBladeT(null), className: `flex-1 overflow-auto relative ${tool === 'blade' ? 'cursor-crosshair' : ''}`, children: _jsxs("div", { style: { width: width + 72 }, className: "relative", children: [_jsxs("div", { className: "sticky top-0 z-20 h-5 bg-zinc-900 border-b border-zinc-800 cursor-pointer", style: { marginLeft: 72 }, onPointerDown: (e) => {
+                                                        }), className: "accent-purple-500" }), "Chroma key"] }), selOverlay.chroma?.enabled && (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center gap-2", children: [_jsx("input", { type: "color", value: selOverlay.chroma.color.toLowerCase(), onChange: (e) => patchOverlay(selOverlay.id, { chroma: { ...selOverlay.chroma, color: e.target.value.toUpperCase() } }), className: "w-8 h-6 bg-transparent" }), _jsx("button", { onClick: () => setTool('pick'), className: "px-2 py-1 rounded bg-zinc-800 text-[10px]", children: "Pick from video" }), _jsx("button", { onClick: () => patchOverlay(selOverlay.id, { chroma: { ...selOverlay.chroma, color: '#0000FF' } }), className: "px-2 py-1 rounded bg-zinc-800 text-[10px]", children: "Blue" })] }), ['similarity', 'smoothness', 'spill'].map((f) => (_jsx(Slider, { onEnd: endLive, label: f === 'spill' ? 'Spill suppression' : f === 'smoothness' ? 'Edge feather' : 'Tolerance', value: selOverlay.chroma[f], min: 0, max: 1, step: 0.01, onChange: (v) => live({ ...tl, overlays: tl.overlays.map((o) => (o.id === selOverlay.id ? { ...o, chroma: { ...o.chroma, [f]: v } } : o)) }) }, f)))] }))] }), _jsx("p", { className: "text-[10px] text-zinc-500", children: "Drag on the canvas to move \u00B7 Track (T) pins it to a moving target" })] })) : selAudio ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: ["Sound ", selAudio.track - 1] }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsx("p", { className: "text-zinc-400", children: vaultById.get(selAudio.assetId)?.name }), _jsx("p", { className: "text-[10px] text-zinc-500", children: "Normalised to \u22123 dB peak; gain is applied on top." }), _jsx("p", { children: "Volume keyframes \u00B7 relative to gain" }), _jsx("div", { className: "flex gap-1", children: [-60, -12, -6, 0, 3].map(v => _jsxs("button", { className: "p-1 rounded bg-zinc-800", onClick: () => {
+                                                const t = T - selAudio.start;
+                                                if (t < 0 || T > selAudio.end)
+                                                    return setToast('Move the playhead into the sound first');
+                                                const levels = [...(selAudio.levels || []).filter(k => Math.abs(k.t - t) > 0.01), { t, v }].sort((a, b) => a.t - b.t);
+                                                if (levels.length <= 40)
+                                                    commit({ ...tl, audio: tl.audio.map(a => a === selAudio ? { ...a, levels } : a) });
+                                            }, children: [v, " dB"] }, v)) }), selAudio.levels?.map(k => _jsxs("button", { className: "block text-violet-300", onClick: () => commit({ ...tl, audio: tl.audio.map(a => a === selAudio ? { ...a, levels: a.levels?.filter(x => x !== k) } : a) }), children: [k.t.toFixed(2), " s \u00B7 ", k.v, " dB \u00D7"] }, k.t)), _jsx(Slider, { onEnd: endLive, label: "Gain", value: selAudio.gainDb, min: -24, max: 6, step: 0.5, onChange: (v) => live({ ...tl, audio: tl.audio.map((a) => (a.id === selAudio.id ? { ...a, gainDb: v } : a)) }), fmtv: (v) => `${v > 0 ? '+' : ''}${v} dB` })] })) : selBase ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsxs("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: ["A-roll \u00B7 ", selBase.kind === 'freeze' ? 'Freeze frame' : selBase.kind === 'asset' ? 'Inserted clip' : 'Gameplay'] }), _jsx("button", { onClick: deleteSelected, disabled: tl.base.length <= 1, className: "p-1 rounded hover:bg-rose-950 text-rose-400 disabled:opacity-30", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsxs("p", { className: "text-zinc-400", children: [segDur(selBase).toFixed(2), " s on the timeline"] }), _jsx("div", { className: "flex gap-1", children: ['Roll', 'Slip', 'Slide'].map(kind => _jsxs("div", { className: "flex-1 text-center rounded bg-zinc-800 p-1", children: [_jsx("p", { children: kind }), [-1, 1].map(d => _jsx("button", { className: "px-1 py-1 text-violet-200", onClick: () => adjust(kind, d), children: d < 0 ? '−1f' : '+1f' }, d))] }, kind)) }), idx > 0 && _jsxs("div", { className: "p-2 space-y-2 rounded bg-zinc-800", children: [_jsx("p", { className: "font-bold", children: "Audio at incoming cut" }), _jsx("div", { className: "flex gap-1", children: ([-1, 0, 1]).map(d => _jsx("button", { disabled: d < 0 ? early === 0 : d > 0 ? late === 0 : false, className: `flex-1 py-1 rounded disabled:opacity-30 ${Math.sign(shift) === d ? 'bg-violet-700' : 'bg-zinc-700'}`, onClick: () => commit({ ...tl, base: tl.base.map((s, i) => i === idx ? { ...s, audioCut: clamp(d * 0.5, early, late) } : s) }), children: d < 0 ? 'J-cut' : d > 0 ? 'L-cut' : 'Hard' }, d)) }), (early < 0 || late > 0) && _jsx(Slider, { label: "Audio offset", fmtv: v => v.toFixed(2) + ' s', min: early, max: late, value: shift, step: 0.01, onEnd: endLive, onChange: v => live({ ...tl, base: tl.base.map((s, i) => i === idx ? { ...s, audioCut: v } : s) }) }), _jsx("p", { className: "text-zinc-400", children: "J starts incoming audio early. L carries outgoing audio forward. Trim clips to leave spare audio." })] }), tl.base.findIndex((s) => s.id === selBase.id) > 0 && (_jsxs("div", { className: "space-y-1", children: [_jsx("span", { className: "text-[10px] font-bold uppercase text-zinc-500", children: "Transition into this clip" }), _jsx("p", { className: "text-[10px] text-zinc-400", children: "Dissolve and wipe hold the outgoing frame. Play across the cut to preview." }), _jsx("div", { className: "grid grid-cols-4 gap-1", children: ['none', 'flash', 'zoom', 'whip', 'glitch', 'dissolve', 'wipe'].map((t) => (_jsx("button", { onClick: () => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, transitionIn: t } : s)) }), className: `py-1 rounded text-[10px] capitalize ${(selBase.transitionIn || 'none') === t ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: t }, t))) })] })), selBase.kind !== 'freeze' && (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex gap-2 items-center", children: ["Ramp to ", selBase.endSpeed?.toFixed(2), "\u00D7 ", [0.5, 1, 2].map(rate => _jsxs("button", { className: "rounded p-1 bg-zinc-800", onClick: () => ramp(selBase, rate), children: [rate, "\u00D7"] }, rate))] }), selBase.endSpeed && _jsxs(_Fragment, { children: [_jsx(Slider, { label: "End speed", value: selBase.endSpeed, min: 0.25, max: 4, step: 0.05, onChange: v => ramp(selBase, v) }), _jsx("button", { onClick: () => ramp(selBase, selBase.speed), children: "Clear ramp" }), _jsx("p", { className: "text-zinc-400", children: "Split for more speed points. Clear the ramp for J/L or rolling edits." })] }), _jsx(Slider, { onEnd: endLive, label: "Speed", value: selBase.speed, min: 0.25, max: 4, step: 0.05, onChange: (v) => live({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, speed: v } : s)) }), fmtv: (v) => `${v.toFixed(2)}x` }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: selBase.preservePitch, onChange: (e) => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, preservePitch: e.target.checked } : s)) }), className: "accent-purple-500" }), " Preserve pitch"] }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: !!selBase.muted, onChange: (e) => commit({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, muted: e.target.checked } : s)) }), className: "accent-purple-500" }), " Mute segment"] })] })), selBase.kind === 'freeze' && (_jsx(Slider, { onEnd: endLive, label: "Hold", value: selBase.freezeDur || 1, min: 0.1, max: 10, step: 0.05, onChange: (v) => live({ ...tl, base: tl.base.map((s) => (s.id === selBase.id ? { ...s, freezeDur: v } : s)) }), fmtv: (v) => `${v.toFixed(2)} s` }))] })) : selCap ? (_jsxs(_Fragment, { children: [_jsxs("div", { className: "flex items-center justify-between", children: [_jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: "Caption" }), _jsx("button", { onClick: deleteSelected, className: "p-1 rounded hover:bg-rose-950 text-rose-400", "aria-label": "Delete", children: _jsx(Trash2, { className: "w-3.5 h-3.5" }) })] }), _jsx("textarea", { rows: 2, value: selCap.text, onChange: (e) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, text: e.target.value } : c)) }), onBlur: endLive, className: "w-full rounded-lg bg-zinc-800 px-2 py-1.5 outline-none select-text" }), _jsx("div", { className: "grid grid-cols-4 gap-1", children: ['impact', 'pill', 'meme', 'neon', 'outline', 'sticker', 'score'].map((s) => (_jsx("button", { onClick: () => commit({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, style: s } : c)) }), className: `py-1 rounded text-[10px] capitalize ${selCap.style === s ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: s }, s))) }), _jsx(Slider, { onEnd: endLive, label: "Size", value: selCap.size, min: 0.03, max: 0.25, step: 0.005, onChange: (v) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, size: v } : c)) }) }), _jsx(Slider, { onEnd: endLive, label: "Y position", value: selCap.yFrac, min: 0.03, max: 0.97, step: 0.005, onChange: (v) => live({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, yFrac: v } : c)) }) }), _jsx("div", { className: "grid grid-cols-4 gap-1", children: ['pop', 'shake', 'slide', 'none'].map((a) => (_jsx("button", { onClick: () => commit({ ...tl, captions: tl.captions.map((c) => (c.id === selCap.id ? { ...c, anim: a } : c)) }), className: `py-1 rounded text-[10px] capitalize ${selCap.anim === a ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: a }, a))) })] })) : (_jsxs(_Fragment, { children: [_jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px]", children: "Canvas \u00B7 9:16" }), _jsx("div", { className: "grid grid-cols-2 gap-1", children: ['pillarbox', 'fill'].map((m) => (_jsx("button", { onClick: () => commit({ ...tl, canvas: { ...tl.canvas, mode: m } }), className: `py-1.5 rounded text-[11px] font-semibold ${tl.canvas.mode === m ? 'bg-[#5b3bb5]' : 'bg-zinc-800'}`, children: m === 'pillarbox' ? 'Blurred pillarbox' : 'Fill (crop)' }, m))) }), tl.canvas.mode === 'pillarbox' ? (_jsxs(_Fragment, { children: [_jsx(Slider, { onEnd: endLive, label: "Background blur", value: tl.canvas.blur, min: 25, max: 50, step: 1, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, blur: v } }), fmtv: (v) => `${v}px` }), _jsx(Slider, { onEnd: endLive, label: "Background brightness", value: tl.canvas.dim, min: 0.3, max: 1, step: 0.01, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, dim: v } }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Foreground size", value: tl.canvas.fgScale, min: 0.6, max: 2, step: 0.01, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fgScale: v } }), fmtv: (v) => `${Math.round(v * 100)}%` }), _jsx(Slider, { onEnd: endLive, label: "Foreground position", value: tl.canvas.fgY, min: 0.2, max: 0.8, step: 0.005, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fgY: v } }) })] })) : (_jsx(Slider, { onEnd: endLive, label: "Crop position", value: tl.canvas.fillX, min: 0, max: 1, step: 0.005, onChange: (v) => live({ ...tl, canvas: { ...tl.canvas, fillX: v } }) })), _jsx("p", { className: "font-bold uppercase text-zinc-400 text-[11px] pt-2 border-t border-zinc-800", children: "Audio" }), _jsx(Slider, { onEnd: endLive, label: "Gameplay volume", value: tl.baseAudio.gainDb, min: -24, max: 6, step: 0.5, onChange: (v) => live({ ...tl, baseAudio: { ...tl.baseAudio, gainDb: v } }), fmtv: (v) => `${v} dB` }), _jsxs("label", { className: "flex items-center gap-2 text-[11px]", children: [_jsx("input", { type: "checkbox", checked: tl.baseAudio.duck, onChange: (e) => commit({ ...tl, baseAudio: { ...tl.baseAudio, duck: e.target.checked } }), className: "accent-purple-500" }), " Auto-duck gameplay under SFX"] }), tl.baseAudio.duck && _jsx(Slider, { onEnd: endLive, label: "Duck amount", value: tl.baseAudio.duckDb, min: -30, max: -3, step: 1, onChange: (v) => live({ ...tl, baseAudio: { ...tl.baseAudio, duckDb: v } }), fmtv: (v) => `${v} dB` }), tl.camera.length > 0 && (_jsx("button", { onClick: () => commit({ ...tl, camera: [] }), className: "w-full py-1 rounded bg-zinc-800 text-[10px] font-semibold", children: "Remove all punch zooms" })), _jsx("p", { className: "text-[10px] text-zinc-500 pt-2", children: "Select a clip on the timeline or an overlay on the canvas to edit it." })] }))] })] }), _jsxs("section", { style: { height: tlHeight }, className: "relative shrink-0 bg-zinc-900 border-t border-zinc-800 flex flex-col min-h-0", children: [_jsx("div", { onPointerDown: startTlResize, onDoubleClick: () => setTlHeight(clampTlHeight(TL_DEFAULT)), role: "separator", "aria-orientation": "horizontal", "aria-label": "Resize timeline", title: "Drag to resize the timeline \u00B7 double-click to reset", className: `absolute -top-1.5 left-0 right-0 h-3 z-40 cursor-row-resize group flex items-center justify-center ${resizingTl ? 'bg-purple-500/20' : ''}`, children: _jsx("div", { className: `h-1 w-12 rounded-full transition-colors ${resizingTl ? 'bg-purple-400' : 'bg-zinc-600 group-hover:bg-purple-400'}` }) }), _jsxs("div", { className: "flex items-center gap-3 px-3 py-1.5", children: [_jsx("button", { onClick: togglePlay, className: "p-1.5 rounded-full bg-white text-black", "aria-label": playing ? 'Pause' : 'Play', children: playing ? _jsx(Pause, { className: "w-4 h-4" }) : _jsx(Play, { className: "w-4 h-4" }) }), _jsxs("span", { className: "text-xs font-mono text-zinc-400 tabular-nums", children: [timecode(T, tl.fps), " / ", timecode(total, tl.fps)] }), _jsxs("button", { onClick: () => setAddSheet({ mode: 'insert' }), className: "hidden sm:flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold", title: "Add media at the playhead (A)", children: [_jsx(Plus, { className: "w-3.5 h-3.5" }), " Add"] }), _jsxs("div", { className: "ml-auto flex items-center gap-2 text-[10px] text-zinc-500", children: [_jsxs("button", { onClick: () => setSnap((v) => !v), title: snap ? 'Snapping on: edges stick to the playhead and other clips' : 'Snapping off', className: `flex items-center gap-1 px-2 py-1 rounded-md font-semibold ${snap ? 'bg-[#5b3bb5]/30 text-purple-200' : 'bg-zinc-800 text-zinc-500'}`, children: [_jsx(Magnet, { className: "w-3.5 h-3.5" }), " Snap"] }), "Zoom", _jsx("input", { type: "range", min: 15, max: 160, value: pxPerSec, onChange: (e) => setPxPerSec(Number(e.target.value)), className: "w-28 accent-purple-500" })] })] }), _jsx("div", { ref: tlScroll, onPointerMove: (e) => tool === 'blade' && setBladeT(snapTo(timeFromX(e.clientX), snapPoints()).t), onPointerLeave: () => setBladeT(null), className: `flex-1 overflow-auto relative ${tool === 'blade' ? 'cursor-crosshair' : ''}`, children: _jsxs("div", { style: { width: width + 72 }, className: "relative", children: [_jsxs("div", { className: "sticky top-0 z-20 h-5 bg-zinc-900 border-b border-zinc-800 cursor-pointer", style: { marginLeft: 72 }, onPointerDown: (e) => {
                                         seek(timeFromX(e.clientX));
                                         const mv = (ev) => seek(timeFromX(ev.clientX));
                                         const up = () => {
@@ -2230,15 +3065,15 @@ export const NleEditorPage = ({ clipId }) => {
                                             } })), Array.from({ length: Math.ceil(total) + 1 }, (_, s) => (_jsxs("div", { className: "absolute top-0 h-full", style: { left: s * pxPerSec }, children: [_jsx("div", { className: `w-px ${s % 5 === 0 ? 'h-3 bg-zinc-500' : 'h-1.5 bg-zinc-700'}` }), (s % 5 === 0 || pxPerSec > 60) && _jsxs("span", { className: "absolute top-2 left-1 text-[9px] text-zinc-500", children: [s, "s"] })] }, s)))] }), TRACK_ROWS.map((row) => (_jsxs("div", { className: "relative flex border-b border-zinc-800/70", style: { height: ROW_H }, children: [_jsx("div", { className: "sticky left-0 z-10 w-[72px] shrink-0 bg-zinc-900 text-[10px] font-semibold text-zinc-400 flex items-center px-2 border-r border-zinc-800 whitespace-nowrap overflow-hidden", children: ROW_LABEL[row] }), _jsxs("div", { className: `relative flex-1 ${dropHint?.row === row ? 'bg-purple-500/10' : ''}`, ...rowDrop(row), onPointerDown: (e) => e.target === e.currentTarget && (setSel(null), seek(timeFromX(e.clientX))), children: [dropHint?.row === row && (_jsx("div", { className: "absolute top-0 bottom-0 z-20 w-0.5 bg-purple-300 pointer-events-none", style: { left: dropHint.t * pxPerSec }, children: _jsx("span", { className: "absolute -top-0.5 left-1 whitespace-nowrap rounded bg-purple-500 px-1 text-[9px] font-bold", children: row === 'v1' ? 'Insert here' : 'Put on top' }) })), row === 'v1' && !playing && tool !== 'blade' && (_jsx("button", { onPointerDown: (e) => e.stopPropagation(), onClick: () => setAddSheet({ mode: 'insert' }), title: "Insert a clip here (A)", className: "absolute top-1/2 -translate-y-1/2 -ml-2.5 z-20 w-5 h-5 rounded-full bg-white text-black shadow flex items-center justify-center hover:scale-110 transition", style: { left: Math.max(10, T * pxPerSec) }, children: _jsx(Plus, { className: "w-3.5 h-3.5" }) })), row === 'v1' &&
                                                     tl.base.map((s, i) => {
                                                         const d = segDur(s);
-                                                        const label = `${s.transitionIn && s.transitionIn !== 'none' ? `⚡${s.transitionIn} · ` : ''}${s.kind === 'freeze' ? '❄ Freeze' : s.kind === 'asset' ? `🎬 ${vaultById.get(s.assetId || '')?.name || 'Cutaway'}` : `Gameplay${s.speed !== 1 ? ` · ${s.speed}x` : ''}`}`;
+                                                        const label = `${s.endSpeed ? s.speed + '→' + s.endSpeed + '× · ' : ''}${s.transitionIn && s.transitionIn !== 'none' ? `⚡${s.transitionIn} · ` : ''}${s.kind === 'freeze' ? '❄ Freeze' : s.kind === 'asset' ? `🎬 ${vaultById.get(s.assetId || '')?.name || 'Cutaway'}` : `Gameplay${s.speed !== 1 ? ` · ${s.speed}x` : ''}`}`;
                                                         return (_jsxs("div", { onPointerDown: (e) => {
                                                                 e.stopPropagation();
                                                                 if (tool === 'blade')
                                                                     return splitAt(snapTo(timeFromX(e.clientX), snapPoints()).t, { type: 'base', id: s.id });
                                                                 setSel({ type: 'base', id: s.id });
-                                                            }, className: `absolute top-0.5 bottom-0.5 rounded flex items-center px-2 text-[10px] font-semibold overflow-hidden ${s.kind === 'freeze' ? 'bg-sky-700' : s.kind === 'asset' ? 'bg-fuchsia-700' : 'bg-emerald-700'} ${sel?.type === 'base' && sel.id === s.id ? 'ring-2 ring-white' : ''}`, style: { left: segStarts[i] * pxPerSec, width: Math.max(4, d * pxPerSec - 1) }, children: [_jsx("span", { className: "truncate pointer-events-none", children: label }), _jsx(Handle, { side: "l", active: sel?.type === 'base' && sel.id === s.id, onPointerDown: (e) => trimBase(e, s.id, 'l') }), _jsx(Handle, { side: "r", active: sel?.type === 'base' && sel.id === s.id, onPointerDown: (e) => trimBase(e, s.id, 'r') })] }, s.id));
+                                                            }, className: `absolute top-0.5 bottom-0.5 rounded flex items-center px-2 text-[10px] font-semibold overflow-hidden ${s.kind === 'freeze' ? 'bg-sky-700' : s.kind === 'asset' ? 'bg-fuchsia-700' : 'bg-emerald-700'} ${sel?.type === 'base' && sel.id === s.id ? 'ring-2 ring-white' : ''}`, style: { left: segStarts[i] * pxPerSec, width: Math.max(4, d * pxPerSec - 1) }, children: [_jsxs("span", { className: "truncate pointer-events-none", children: ["A-roll \u00B7 ", label] }), _jsx(Handle, { side: "l", active: sel?.type === 'base' && sel.id === s.id, onPointerDown: (e) => trimBase(e, s.id, 'l') }), _jsx(Handle, { side: "r", active: sel?.type === 'base' && sel.id === s.id, onPointerDown: (e) => trimBase(e, s.id, 'r') })] }, s.id));
                                                     }), row === 'a1' &&
-                                                    tl.base.map((s, i) => (_jsx("div", { className: `absolute top-1 bottom-1 rounded-sm ${s.kind === 'freeze' || s.muted ? 'bg-zinc-800' : 'bg-emerald-900/70'}`, style: { left: segStarts[i] * pxPerSec, width: Math.max(2, segDur(s) * pxPerSec - 1) } }, s.id))), row === 'cam' &&
+                                                    tl.base.map((s, i) => (_jsx("div", { className: `absolute top-1 bottom-1 rounded-sm ${s.kind === 'freeze' || s.muted ? 'bg-zinc-800' : 'bg-emerald-900/70'}`, style: { left: (segStarts[i] + audioEdge(tl, i)) * pxPerSec, width: Math.max(2, (segDur(s) + audioEdge(tl, i + 1) - audioEdge(tl, i)) * pxPerSec - 1) }, children: _jsx("span", { className: "text-[10px] pl-1", children: audioEdge(tl, i) < 0 ? 'J-cut' : audioEdge(tl, i) > 0 ? 'L-cut' : '' }) }, s.id))), row === 'cam' &&
                                                     tl.camera.map((k, i) => (_jsx("div", { title: `zoom ${Math.round(k.scale * 100)}%`, className: "absolute top-2 w-2.5 h-2.5 rotate-45 bg-amber-400 -ml-1", style: { left: k.t * pxPerSec } }, i))), ['v2', 'v3', 'v4'].includes(row) &&
                                                     tl.overlays
                                                         .filter((o) => `v${o.track}` === row)
@@ -2256,5 +3091,5 @@ export const NleEditorPage = ({ clipId }) => {
                 })(), canReplace: sel?.type === 'base' || sel?.type === 'overlay', initialMode: addSheet.mode, desktopBottom: tlHeight + 8, onClose: () => setAddSheet(null), onUpload: (files) => onUpload(files), onAdd: async (pick, mode) => {
                     const v = await resolvePick(pick);
                     return v ? placeMedia(v, mode) : false;
-                } })), job?.status === 'done' && job.videoUrl && (_jsx("a", { href: `${API_BASE}${job.videoUrl}`, target: "_blank", rel: "noreferrer", className: "fixed top-14 right-4 z-50 bg-emerald-600 text-xs font-semibold px-3 py-2 rounded-lg shadow-xl", onClick: () => setJob(null), children: "\u2713 Export ready \u2014 open video" }))] }));
+                } })), job?.status === 'done' && job.videoUrl && (_jsx("a", { href: `/workspace?tab=publish&ready=${encodeURIComponent(clipId)}`, className: "fixed bottom-32 right-4 z-50 bg-violet-700 text-white text-xs font-semibold px-4 py-3 rounded-lg shadow-xl", children: "Review for publishing" })), job?.status === 'done' && job.videoUrl && (_jsx("a", { href: `${API_BASE}${job.videoUrl}`, target: "_blank", rel: "noreferrer", className: "fixed bottom-20 right-4 z-50 bg-emerald-600 text-xs font-semibold px-3 py-2 rounded-lg shadow-xl", onClick: () => setJob(null), children: "\u2713 Export ready \u2014 open video" }))] }));
 };

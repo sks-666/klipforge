@@ -1,5 +1,5 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
-import { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Sparkles, Upload, Film, Library, Clock, Send, Save, ListPlus, AlertTriangle, CheckCircle2, ExternalLink, Flame, Loader2, Hash, Copy } from 'lucide-react';
 import { apiFetch, API_BASE } from '../../lib/api';
 import { fmtDateTime, fromLocalInput, toLocalInput } from '../../lib/time';
@@ -31,6 +31,8 @@ export const Composer = () => {
     const [tab, setTab] = useState('all');
     const [when, setWhen] = useState('');
     const [busy, setBusy] = useState(null);
+    const generation = useRef(0);
+    const [savedExportId, setSavedExportId] = useState(null);
     const [aiBusy, setAiBusy] = useState(false);
     const [tone, setTone] = useState('hype');
     const [aiTags, setAiTags] = useState([]);
@@ -64,7 +66,7 @@ export const Composer = () => {
         }
         const at = seed.scheduledAt || editing?.scheduledAt;
         setWhen(at ? toLocalInput(Date.parse(at), tz) : toLocalInput(nextBestSlot(bestTimes, tz), tz));
-        if (!src && accounts.length === 1)
+        if (!src && !seed.fromPublish && accounts.length === 1)
             setAccountIds([accounts[0].id]);
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
     // A clip passed in from the Projects page: select it once the media list arrives.
@@ -76,8 +78,8 @@ export const Composer = () => {
             if (c) {
                 pickClip(p.id, p.name, c);
                 setOpenProject(p.id);
-                if (!caption)
-                    runAi(c.id, 'all');
+                if (!caption && !readOnly && !seed.post)
+                    runAi(c.id, 'all', !!seed.fromPublish);
                 return;
             }
         }
@@ -89,7 +91,9 @@ export const Composer = () => {
     }, [closeComposer]);
     function pickClip(projectId, projectName, c) {
         const [w, h] = RATIO_DIMS[c.ratio] || RATIO_DIMS['9:16'];
-        setSel({ projectId, clipId: c.id, mediaUrl: c.mediaUrl, thumbnailUrl: c.thumbnailUrl, mediaMeta: { width: w, height: h, durationSec: c.durationSec, kind: 'video' }, label: `${projectName} · ${c.title}` });
+        generation.current++;
+        setAiBusy(false);
+        setSel({ projectId, clipId: c.id, mediaUrl: c.mediaUrl, thumbnailUrl: c.thumbnailUrl, mediaMeta: { width: w, height: h, durationSec: c.durationSec, kind: 'video' }, label: projectName === c.title ? c.title : `${projectName} · ${c.title}` });
     }
     const selectedAccounts = accounts.filter((a) => accountIds.includes(a.id));
     const activeAccount = selectedAccounts.find((a) => a.id === tab) || null;
@@ -127,18 +131,23 @@ export const Composer = () => {
         else
             setFirstComment(value);
     };
-    async function runAi(clipId = sel.clipId, forTab = tab) {
+    async function runAi(clipId = sel.clipId, forTab = tab, useExport = true) {
         const acc = accounts.find((a) => a.id === forTab);
         if (!clipId && !(caption || title).trim()) {
             toast.info('Pick a clip or type a few words first', 'AI captions use the clip title, transcript and detected moment.');
             return;
         }
+        const request = ++generation.current;
         setAiBusy(true);
         try {
             const res = await apiFetch('/api/v1/planner/ai-caption', {
                 method: 'POST',
-                body: JSON.stringify({ clipId: clipId || undefined, text: clipId ? undefined : caption || title, platform: acc?.platform || 'general', tone }),
+                body: JSON.stringify({ vision: !!clipId && useExport, clipId: clipId || undefined, text: clipId ? undefined : caption || title, platform: acc?.platform || 'general', tone }),
             });
+            if (request !== generation.current)
+                return;
+            if (clipId && useExport)
+                setSavedExportId(clipId);
             const s = res.suggestion;
             const full = acc?.platform === 'x' ? `${s.caption} ${s.hashtags.slice(0, 2).join(' ')}` : `${s.caption}\n\n${s.hashtags.join(' ')}`;
             if (acc)
@@ -153,7 +162,8 @@ export const Composer = () => {
             toast.error("Couldn't write a caption", e.message);
         }
         finally {
-            setAiBusy(false);
+            if (request === generation.current)
+                setAiBusy(false);
         }
     }
     const tagSuggestions = useMemo(() => {
@@ -228,13 +238,15 @@ export const Composer = () => {
             if (action === 'schedule')
                 toast.success('Post scheduled', `${fmtDateTime(p.scheduledAt, tz)} · ${p.targets.map((t) => PLATFORMS[t.platform]?.short).join(', ')}`);
             else if (action === 'now') {
-                if (p.status === 'published')
+                if (selectedAccounts.every(a => a.mode === 'sandbox'))
+                    toast.info('Sandbox only', 'No live post was sent.');
+                else if (p.status === 'published')
                     toast.success(`Published to ${p.targets.map((t) => PLATFORMS[t.platform]?.short).join(', ')}`);
                 else if (p.status === 'failed')
                     toast.error('Publishing failed', p.targets.find((t) => t.error)?.error || undefined);
                 else
                     toast.info('Publishing…', 'We’ll notify you when it’s live.');
-                if (p.targets.some((t) => t.platform === 'tiktok') && p.status !== 'failed')
+                if (selectedAccounts.some(a => a.platform === 'tiktok' && a.mode === 'live') && p.status !== 'failed')
                     toast.info('Sent to TikTok', 'Your video may take a few minutes to process before it appears on your TikTok profile.');
                 window.dispatchEvent(new Event('kf:notifications-poll'));
             }
@@ -286,6 +298,12 @@ export const Composer = () => {
         }
     }
     const done = async (action) => {
+        if ((action === 'now' || action === 'schedule') && selectedAccounts.length) {
+            const targets = selectedAccounts.map(a => a.platformName + ' · ' + (a.page || a.username) + ' (' + a.mode + ')').join('\n');
+            const timing = action === 'now' ? 'now' : fmtDateTime(whenMs, tz);
+            if (!window.confirm('Confirm post ' + timing + '\n' + sel.label + '\n\n' + targets))
+                return;
+        }
         if (await submit(action))
             closeComposer();
     };
@@ -297,7 +315,7 @@ export const Composer = () => {
     const previewAcc = selectedAccounts.find((a) => a.id === (previewFor || tab)) || selectedAccounts[0] || null;
     const previewPlatform = (previewAcc?.platform || 'tiktok');
     const previewContent = previewAcc ? contentFor(previewAcc.id) : { caption, title, firstComment };
-    return (_jsxs("div", { className: "fixed inset-0 z-[60] flex justify-end", role: "dialog", "aria-modal": "true", "aria-label": "Post composer", children: [_jsx("div", { className: "absolute inset-0 bg-black/50", onClick: closeComposer }), _jsxs("div", { className: "relative w-full lg:w-[min(1040px,92vw)] h-full bg-zinc-50 dark:bg-zinc-950 shadow-2xl flex flex-col", children: [_jsxs("div", { className: "flex items-center justify-between gap-2 px-4 sm:px-5 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shrink-0", children: [_jsxs("div", { className: "min-w-0", children: [_jsx("p", { className: "text-sm font-bold truncate", children: readOnly ? 'Post details' : isTemplate ? (editing ? 'Edit library item' : 'New library item') : editing ? 'Edit post' : 'Create post' }), editing && _jsx("p", { className: "text-[11px] text-zinc-500 capitalize", children: editing.status })] }), _jsx("button", { onClick: closeComposer, "aria-label": "Close", className: "p-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800", children: _jsx(X, { className: "w-5 h-5" }) })] }), _jsx("div", { className: "flex-1 overflow-y-auto", children: _jsxs("div", { className: "grid lg:grid-cols-[1fr_280px] gap-4 p-4 sm:p-5", children: [_jsxs("div", { className: "space-y-4 min-w-0", children: [readOnly && editing && (_jsxs("div", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2", children: [editing.targets.map((t) => (_jsxs("div", { className: "flex items-center gap-2 text-xs", children: [_jsx(PlatformIcon, { platform: t.platform, size: 18 }), _jsx("span", { className: "font-semibold", children: t.username }), _jsx("span", { className: `ml-auto font-semibold ${t.status === 'published' ? 'text-emerald-600' : t.status === 'failed' ? 'text-rose-600' : 'text-amber-600'}`, children: t.status }), t.remoteUrl && (_jsxs("a", { href: t.remoteUrl, target: "_blank", rel: "noreferrer", className: "text-[#5b3bb5] flex items-center gap-0.5 font-semibold", children: ["View ", _jsx(ExternalLink, { className: "w-3 h-3" })] }))] }, t.id))), editing.publishedAt && _jsxs("p", { className: "text-[11px] text-zinc-500", children: ["Published ", fmtDateTime(editing.publishedAt, tz)] })] })), _jsxs("section", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-3", children: [_jsxs("div", { className: "flex items-center justify-between gap-2", children: [_jsx("h3", { className: "text-sm font-bold", children: "Media" }), sel.mediaUrl && !readOnly && (_jsx("button", { onClick: () => setSel(EMPTY_MEDIA), className: "text-xs font-semibold text-zinc-500 hover:underline", children: "Change" }))] }), sel.mediaUrl ? (_jsxs("div", { className: "flex items-center gap-3", children: [_jsx("img", { src: mediaSrc(sel.thumbnailUrl), alt: "", className: "w-12 h-20 rounded-lg object-cover bg-zinc-200 dark:bg-zinc-800" }), _jsxs("div", { className: "min-w-0 text-xs", children: [_jsx("p", { className: "font-semibold truncate", children: sel.label || 'Selected media' }), _jsxs("p", { className: "text-zinc-500", children: [sel.mediaMeta?.durationSec ? `${Math.round(sel.mediaMeta.durationSec)}s` : '', sel.mediaMeta?.width ? ` · ${sel.mediaMeta.width}×${sel.mediaMeta.height}` : '', sel.mediaMeta?.bytes ? ` · ${(sel.mediaMeta.bytes / 1048576).toFixed(1)} MB` : ''] })] })] })) : (_jsxs(_Fragment, { children: [_jsx("div", { className: "flex gap-1 p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold", children: [
+    return (_jsxs("div", { className: "fixed inset-0 z-[60] flex justify-end", role: "dialog", "aria-modal": "true", "aria-label": "Post composer", children: [_jsx("div", { className: "absolute inset-0 bg-black/50", onClick: closeComposer }), _jsxs("div", { className: "relative w-full lg:w-[min(1040px,92vw)] h-full bg-zinc-50 dark:bg-zinc-950 shadow-2xl flex flex-col", children: [_jsxs("div", { className: "flex items-center justify-between gap-2 px-4 sm:px-5 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shrink-0", children: [_jsxs("div", { className: "min-w-0", children: [_jsx("p", { className: "text-sm font-bold truncate", children: readOnly ? 'Post details' : isTemplate ? (editing ? 'Edit library item' : 'New library item') : editing ? 'Edit post' : 'Create post' }), editing && _jsx("p", { className: "text-[11px] text-zinc-500 capitalize", children: editing.status })] }), _jsx("button", { onClick: closeComposer, "aria-label": "Close", className: "p-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800", children: _jsx(X, { className: "w-5 h-5" }) })] }), _jsx("div", { className: "flex-1 overflow-y-auto", children: _jsxs("div", { className: "grid lg:grid-cols-[1fr_280px] gap-4 p-4 sm:p-5", children: [_jsxs("div", { className: "space-y-4 min-w-0", children: [readOnly && editing && (_jsxs("div", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-2", children: [editing.targets.map((t) => (_jsxs("div", { className: "flex items-center gap-2 text-xs", children: [_jsx(PlatformIcon, { platform: t.platform, size: 18 }), _jsx("span", { className: "font-semibold", children: t.username }), _jsx("span", { className: `ml-auto font-semibold ${t.status === 'published' ? 'text-emerald-600' : t.status === 'failed' ? 'text-rose-600' : 'text-amber-600'}`, children: t.status }), t.remoteUrl && (_jsxs("a", { href: t.remoteUrl, target: "_blank", rel: "noreferrer", className: "text-[#5b3bb5] flex items-center gap-0.5 font-semibold", children: ["View ", _jsx(ExternalLink, { className: "w-3 h-3" })] }))] }, t.id))), editing.publishedAt && _jsxs("p", { className: "text-[11px] text-zinc-500", children: ["Published ", fmtDateTime(editing.publishedAt, tz)] })] })), _jsxs("section", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-3", children: [_jsxs("div", { className: "flex items-center justify-between gap-2", children: [_jsx("h3", { className: "text-sm font-bold", children: "Media" }), sel.mediaUrl && !readOnly && (_jsx("button", { onClick: () => setSel(EMPTY_MEDIA), className: "text-xs font-semibold text-zinc-500 hover:underline", children: "Change" }))] }), sel.mediaUrl ? (_jsxs("div", { className: "flex items-center gap-3", children: [_jsx("img", { src: mediaSrc(sel.thumbnailUrl), alt: "", className: "w-12 h-20 rounded-lg object-cover bg-zinc-200 dark:bg-zinc-800" }), _jsxs("div", { className: "min-w-0 text-xs", children: [_jsx("p", { className: "font-semibold truncate", children: sel.label || 'Selected media' }), _jsxs("p", { className: "text-zinc-500", children: [sel.mediaMeta?.durationSec ? `${Math.round(sel.mediaMeta.durationSec * 10) / 10}s` : '', sel.mediaMeta?.width ? ` · ${sel.mediaMeta.width}×${sel.mediaMeta.height}` : '', sel.mediaMeta?.bytes ? ` · ${(sel.mediaMeta.bytes / 1048576).toFixed(1)} MB` : ''] })] })] })) : (_jsxs(_Fragment, { children: [_jsx("div", { className: "flex gap-1 p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-xs font-semibold", children: [
                                                                 ['projects', Film, 'Project clips'],
                                                                 ['upload', Upload, 'Upload'],
                                                                 ['library', Library, 'Library'],
@@ -311,20 +329,20 @@ export const Composer = () => {
                                                                         setCaption(l.caption);
                                                                         setTitle(l.title || '');
                                                                         setFirstComment(l.firstComment || '');
-                                                                    }, className: "w-full flex items-center gap-2 p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-left hover:border-[#5b3bb5]", children: [l.thumbnailUrl && _jsx("img", { src: mediaSrc(l.thumbnailUrl), alt: "", className: "w-8 h-12 rounded object-cover" }), _jsx("span", { className: "text-xs line-clamp-2", children: l.caption || 'No caption' })] }, l.id)))] }))] }))] }), !isTemplate && (_jsxs("section", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-3", children: [_jsx("h3", { className: "text-sm font-bold", children: "Publish to" }), accounts.length === 0 ? (_jsx("p", { className: "text-xs text-zinc-500", children: "Connect an account first (\u22EE \u2192 Connected accounts)." })) : (_jsx("div", { className: "flex flex-wrap gap-2", children: accounts.map((a) => {
+                                                                    }, className: "w-full flex items-center gap-2 p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-left hover:border-[#5b3bb5]", children: [l.thumbnailUrl && _jsx("img", { src: mediaSrc(l.thumbnailUrl), alt: "", className: "w-8 h-12 rounded object-cover" }), _jsx("span", { className: "text-xs line-clamp-2", children: l.caption || 'No caption' })] }, l.id)))] }))] }))] }), !isTemplate && (_jsxs("section", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-3", children: [_jsx("h3", { className: "text-sm font-bold", children: "Publish to" }), accounts.length === 0 ? (_jsx("p", { className: "text-xs text-zinc-500", children: "Connect a live account under Publish \u2192 Manage accounts." })) : (_jsx("div", { className: "flex flex-wrap gap-2", children: accounts.map((a) => {
                                                         const on = accountIds.includes(a.id);
                                                         return (_jsxs("button", { disabled: readOnly, onClick: () => {
                                                                 setAccountIds((ids) => (on ? ids.filter((x) => x !== a.id) : [...ids, a.id]));
                                                                 if (on && tab === a.id)
                                                                     setTab('all');
-                                                            }, className: `flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5 rounded-xl border text-xs font-semibold transition ${on ? 'border-[#5b3bb5] bg-purple-50 dark:bg-purple-950/40' : 'border-zinc-200 dark:border-zinc-700 opacity-70 hover:opacity-100'}`, children: [_jsx(PlatformIcon, { platform: a.platform, size: 18 }), a.username, a.status === 'expired' && _jsx("span", { className: "text-rose-500", children: "\u00B7 expired" }), on && _jsx(CheckCircle2, { className: "w-3.5 h-3.5 text-[#5b3bb5]" })] }, a.id));
+                                                            }, className: `flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5 rounded-xl border text-xs font-semibold transition ${on ? 'border-[#5b3bb5] bg-purple-50 dark:bg-purple-950/40' : 'border-zinc-200 dark:border-zinc-700 opacity-70 hover:opacity-100'}`, children: [_jsx(PlatformIcon, { platform: a.platform, size: 18 }), a.page || a.username, " \u00B7 ", a.mode === 'sandbox' ? 'Sandbox' : 'Live', a.status === 'expired' && _jsx("span", { className: "text-rose-500", children: "\u00B7 expired" }), on && _jsx(CheckCircle2, { className: "w-3.5 h-3.5 text-[#5b3bb5]" })] }, a.id));
                                                     }) }))] })), _jsxs("section", { className: "bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 overflow-hidden", children: [selectedAccounts.length > 0 && (_jsxs("div", { className: "flex gap-1 px-3 pt-3 overflow-x-auto no-scrollbar border-b border-zinc-100 dark:border-zinc-800", children: [_jsx("button", { onClick: () => setTab('all'), className: `px-3 py-2 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap ${tab === 'all' ? 'border-[#5b3bb5] text-[#5b3bb5]' : 'border-transparent text-zinc-500'}`, children: "All platforms" }), selectedAccounts.map((a) => {
                                                             const errs = problems[a.id] || serverProblems[a.id];
                                                             return (_jsxs("button", { onClick: () => {
                                                                     setTab(a.id);
                                                                     setPreviewFor(a.id);
                                                                 }, className: `flex items-center gap-1 px-3 py-2 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap ${tab === a.id ? 'border-[#5b3bb5] text-[#5b3bb5]' : 'border-transparent text-zinc-500'}`, children: [_jsx(PlatformIcon, { platform: a.platform, size: 14 }), " ", PLATFORMS[a.platform]?.short, errs?.length ? _jsx(AlertTriangle, { className: "w-3.5 h-3.5 text-rose-500" }) : overrides[a.id]?.caption || overrides[a.id]?.title ? _jsx("span", { className: "w-1.5 h-1.5 rounded-full bg-[#5b3bb5]" }) : null] }, a.id));
-                                                        })] })), _jsxs("div", { className: "p-4 space-y-3", children: [activeAccount && _jsxs("p", { className: "text-[11px] text-zinc-500", children: ["Leave a field empty to use the \u201CAll platforms\u201D text for ", PLATFORMS[activeAccount.platform]?.name, "."] }), (youtubeSelected && (!activeAccount || activeAccount.platform === 'youtube')) || (isTemplate && !activeAccount) ? (_jsxs("div", { children: [_jsxs("div", { className: "flex justify-between text-[11px] font-semibold text-zinc-500 mb-1", children: [_jsxs("label", { htmlFor: "kf-title", children: ["Title ", youtubeSelected ? '(YouTube)' : ''] }), _jsxs("span", { className: (activeAccount ? contentFor(activeAccount.id).title : title).length > 100 ? 'text-rose-600' : '', children: [(activeAccount ? overrides[activeAccount.id]?.title ?? '' : title).length, "/100"] })] }), _jsx("input", { id: "kf-title", disabled: readOnly, value: activeAccount ? overrides[activeAccount.id]?.title ?? '' : title, onChange: (e) => setField('title', e.target.value), placeholder: activeAccount ? title || 'Video title' : 'Video title', className: "w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent text-sm" })] })) : null, _jsxs("div", { children: [_jsxs("div", { className: "flex items-center justify-between gap-2 text-[11px] font-semibold text-zinc-500 mb-1", children: [_jsx("label", { htmlFor: "kf-caption", children: "Caption" }), _jsxs("span", { className: effectiveCaption.length > captionLimit ? 'text-rose-600' : '', children: [effectiveCaption.length, "/", captionLimit] })] }), _jsx("textarea", { id: "kf-caption", disabled: readOnly, rows: 6, value: curCaption, onChange: (e) => setField('caption', e.target.value), placeholder: activeAccount ? caption || 'Caption for this platform' : 'Write a caption… #hashtags', className: "w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent text-sm resize-y" }), !readOnly && (_jsxs("div", { className: "flex flex-wrap items-center gap-1.5 mt-2", children: [_jsxs("button", { onClick: () => runAi(), disabled: aiBusy, className: "flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 text-white text-xs font-semibold disabled:opacity-60", children: [aiBusy ? _jsx(Loader2, { className: "w-3.5 h-3.5 animate-spin" }) : _jsx(Sparkles, { className: "w-3.5 h-3.5" }), " AI caption"] }), _jsxs("select", { value: tone, onChange: (e) => setTone(e.target.value), "aria-label": "Caption tone", className: "px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs", children: [_jsx("option", { value: "hype", children: "Hype" }), _jsx("option", { value: "funny", children: "Funny" }), _jsx("option", { value: "chill", children: "Chill" }), _jsx("option", { value: "pro", children: "Pro" })] }), _jsx("span", { className: "flex items-center gap-1 text-[11px] text-zinc-400 ml-1", children: _jsx(Hash, { className: "w-3 h-3" }) }), tagSuggestions.map((t) => (_jsx("button", { onClick: () => addTag(t), className: "px-2 py-1 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[11px] font-medium hover:bg-purple-100 dark:hover:bg-purple-950/50", children: t }, t)))] }))] }), !isTemplate &&
+                                                        })] })), _jsxs("div", { className: "p-4 space-y-3", children: [activeAccount && _jsxs("p", { className: "text-[11px] text-zinc-500", children: ["Leave a field empty to use the \u201CAll platforms\u201D text for ", PLATFORMS[activeAccount.platform]?.name, "."] }), (youtubeSelected && (!activeAccount || activeAccount.platform === 'youtube')) || (isTemplate && !activeAccount) ? (_jsxs("div", { children: [_jsxs("div", { className: "flex justify-between text-[11px] font-semibold text-zinc-500 mb-1", children: [_jsxs("label", { htmlFor: "kf-title", children: ["Title ", youtubeSelected ? '(YouTube)' : ''] }), _jsxs("span", { className: (activeAccount ? contentFor(activeAccount.id).title : title).length > 100 ? 'text-rose-600' : '', children: [(activeAccount ? overrides[activeAccount.id]?.title ?? '' : title).length, "/100"] })] }), _jsx("input", { id: "kf-title", disabled: readOnly, value: activeAccount ? overrides[activeAccount.id]?.title ?? '' : title, onChange: (e) => setField('title', e.target.value), placeholder: activeAccount ? title || 'Video title' : 'Video title', className: "w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent text-sm" })] })) : null, _jsxs("div", { children: [_jsxs("div", { className: "flex items-center justify-between gap-2 text-[11px] font-semibold text-zinc-500 mb-1", children: [_jsx("label", { htmlFor: "kf-caption", children: "Caption" }), _jsxs("span", { className: effectiveCaption.length > captionLimit ? 'text-rose-600' : '', children: [effectiveCaption.length, "/", captionLimit] })] }), _jsx("textarea", { id: "kf-caption", disabled: readOnly, rows: 6, value: curCaption, onChange: (e) => { generation.current++; setAiBusy(false); setField('caption', e.target.value); }, placeholder: activeAccount ? caption || 'Caption for this platform' : 'Write a caption… #hashtags', className: "w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent text-sm resize-y" }), !readOnly && (_jsxs("div", { className: "flex flex-wrap items-center gap-1.5 mt-2", children: [_jsxs("button", { onClick: () => runAi(), disabled: aiBusy, className: "flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 text-white text-xs font-semibold disabled:opacity-60", children: [aiBusy ? _jsx(Loader2, { className: "w-3.5 h-3.5 animate-spin" }) : _jsx(Sparkles, { className: "w-3.5 h-3.5" }), " ", aiBusy ? 'Loading caption…' : savedExportId && savedExportId === sel.clipId ? 'Use saved caption' : 'AI caption & hashtags'] }), (!savedExportId || savedExportId !== sel.clipId) && _jsxs("select", { value: tone, onChange: (e) => setTone(e.target.value), "aria-label": "Caption tone", className: "px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs", children: [_jsx("option", { value: "hype", children: "Hype" }), _jsx("option", { value: "funny", children: "Funny" }), _jsx("option", { value: "chill", children: "Chill" }), _jsx("option", { value: "pro", children: "Pro" })] }), _jsx("span", { className: "flex items-center gap-1 text-[11px] text-zinc-400 ml-1", children: _jsx(Hash, { className: "w-3 h-3" }) }), tagSuggestions.map((t) => (_jsx("button", { onClick: () => addTag(t), className: "px-2 py-1 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[11px] font-medium hover:bg-purple-100 dark:hover:bg-purple-950/50", children: t }, t)))] }))] }), !isTemplate &&
                                                             ['youtube']
                                                                 .filter((pl) => (activeAccount ? activeAccount.platform === pl : selectedAccounts.some((x) => x.platform === pl)))
                                                                 .map((pl) => {

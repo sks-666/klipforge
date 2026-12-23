@@ -1,10 +1,12 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Home, FolderKanban, Calendar, BarChart3, Menu } from 'lucide-react';
+import { Home, FolderKanban, Send, Calendar, BarChart3, Menu } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 const TABS = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'projects', label: 'Projects', icon: FolderKanban },
+    { id: 'publish', label: 'Publish', icon: Send },
     { id: 'calendar', label: 'Calendar', icon: Calendar },
     { id: 'analytics', label: 'Analytics', icon: BarChart3 },
 ];
@@ -15,7 +17,7 @@ const TABS = [
 export const MobileNav = () => {
     const navigate = useNavigate();
     const { activeTab, setActiveTab, setMobileNavOpen } = useAppStore();
-    return (_jsx("nav", { "aria-label": "Primary", className: "lg:hidden fixed inset-x-0 bottom-0 z-30 bg-white/95 dark:bg-zinc-900/95 backdrop-blur border-t border-zinc-200 dark:border-zinc-800 pb-safe", children: _jsxs("ul", { className: "grid grid-cols-5 h-14", children: [TABS.map(({ id, label, icon: Icon }) => {
+    return (_jsx("nav", { "aria-label": "Primary", className: "lg:hidden fixed inset-x-0 bottom-0 z-30 bg-white/95 dark:bg-zinc-900/95 backdrop-blur border-t border-zinc-200 dark:border-zinc-800 pb-safe", children: _jsxs("ul", { className: "grid grid-cols-6 h-14", children: [TABS.map(({ id, label, icon: Icon }) => {
                     const active = activeTab === id;
                     return (_jsx("li", { children: _jsxs("button", { onClick: () => {
                                 setActiveTab(id);

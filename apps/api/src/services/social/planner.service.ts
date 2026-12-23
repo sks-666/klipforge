@@ -87,7 +87,7 @@ export async function clipMedia(workspaceId: string, clipId: string) {
     project: clip.project,
     media_url: `/media/clips/${clip.id}.mp4?v=${v}`,
     thumbnail_url: `/media/clips/${clip.id}.jpg?v=${v}`,
-    media_meta: { width, height, durationSec: (clip.end_ms - clip.start_ms) / 1000, bytes, kind: 'video' } as MediaMeta & { kind: string },
+    media_meta: { width, height, durationSec: clip.edit_doc_json?.timelineDuration ?? (clip.end_ms - clip.start_ms) / 1000, bytes, kind: 'video' } as MediaMeta & { kind: string },
   };
 }
 

@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Home,
-  FolderKanban,
+  Radio,
+  FolderKanban, Send,
   Download,
   Calendar,
   BarChart3,
@@ -23,7 +24,9 @@ import { useAppStore, WorkspaceTab } from '../../store/useAppStore';
 const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'projects', label: 'Projects', icon: FolderKanban },
+  { id: 'live', label: 'Live Clipping', icon: Radio },
   { id: 'exported', label: 'Exported', icon: Download },
+  { id: 'publish', label: 'Publish', icon: Send },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
   { id: 'brand-kit', label: 'Brand kit', icon: Palette },
@@ -51,7 +54,7 @@ export const Sidebar: React.FC = () => {
 
   const handleNav = (tab: WorkspaceTab) => {
     setActiveTab(tab);
-    navigate('/workspace');
+    navigate(tab === 'live' ? '/workspace?tab=live' : '/workspace');
   };
 
   const initial = activeWorkspace?.name?.charAt(0).toUpperCase() || 'K';

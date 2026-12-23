@@ -89,6 +89,7 @@ export interface MediaProject {
 
 /** What the composer opens with. */
 export interface ComposerSeed {
+  fromPublish?: boolean;
   post?: Post; // edit existing
   clipId?: string;
   projectId?: string;

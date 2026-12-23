@@ -38,7 +38,7 @@ export async function mutateWorkspaceCredits(params: {
   refType?: string;
   refId?: string;
 }) {
-  return prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx: import('@prisma/client').Prisma.TransactionClient) => {
     const ws = await tx.workspace.findUniqueOrThrow({
       where: { id: params.workspaceId },
     });

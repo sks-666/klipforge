@@ -46,6 +46,8 @@ export const Composer: React.FC = () => {
   const [tab, setTab] = useState<string>('all');
   const [when, setWhen] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
+  const generation = useRef(0);
+  const [savedExportId, setSavedExportId] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [tone, setTone] = useState<'hype' | 'funny' | 'chill' | 'pro'>('hype');
   const [aiTags, setAiTags] = useState<string[]>([]);
@@ -84,7 +86,7 @@ export const Composer: React.FC = () => {
     }
     const at = seed.scheduledAt || editing?.scheduledAt;
     setWhen(at ? toLocalInput(Date.parse(at), tz) : toLocalInput(nextBestSlot(bestTimes, tz), tz));
-    if (!src && accounts.length === 1) setAccountIds([accounts[0].id]);
+    if (!src && !seed.fromPublish && accounts.length === 1) setAccountIds([accounts[0].id]);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A clip passed in from the Projects page: select it once the media list arrives.
@@ -95,7 +97,7 @@ export const Composer: React.FC = () => {
       if (c) {
         pickClip(p.id, p.name, c);
         setOpenProject(p.id);
-        if (!caption) runAi(c.id, 'all');
+        if (!caption && !readOnly && !seed.post) runAi(c.id, 'all', !!seed.fromPublish);
         return;
       }
     }
@@ -109,7 +111,9 @@ export const Composer: React.FC = () => {
 
   function pickClip(projectId: string, projectName: string, c: (typeof media)[number]['clips'][number]) {
     const [w, h] = RATIO_DIMS[c.ratio] || RATIO_DIMS['9:16'];
-    setSel({ projectId, clipId: c.id, mediaUrl: c.mediaUrl, thumbnailUrl: c.thumbnailUrl, mediaMeta: { width: w, height: h, durationSec: c.durationSec, kind: 'video' }, label: `${projectName} · ${c.title}` });
+    generation.current++;
+    setAiBusy(false);
+    setSel({ projectId, clipId: c.id, mediaUrl: c.mediaUrl, thumbnailUrl: c.thumbnailUrl, mediaMeta: { width: w, height: h, durationSec: c.durationSec, kind: 'video' }, label: projectName === c.title ? c.title : `${projectName} · ${c.title}` });
   }
 
   const selectedAccounts = accounts.filter((a) => accountIds.includes(a.id));
@@ -147,18 +151,21 @@ export const Composer: React.FC = () => {
     else setFirstComment(value);
   };
 
-  async function runAi(clipId = sel.clipId, forTab = tab) {
+  async function runAi(clipId = sel.clipId, forTab = tab, useExport = true) {
     const acc = accounts.find((a) => a.id === forTab);
     if (!clipId && !(caption || title).trim()) {
       toast.info('Pick a clip or type a few words first', 'AI captions use the clip title, transcript and detected moment.');
       return;
     }
+    const request = ++generation.current;
     setAiBusy(true);
     try {
       const res = await apiFetch<{ suggestion: { caption: string; hashtags: string[]; title: string } }>('/api/v1/planner/ai-caption', {
         method: 'POST',
-        body: JSON.stringify({ clipId: clipId || undefined, text: clipId ? undefined : caption || title, platform: acc?.platform || 'general', tone }),
+        body: JSON.stringify({ vision: !!clipId && useExport, clipId: clipId || undefined, text: clipId ? undefined : caption || title, platform: acc?.platform || 'general', tone }),
       });
+      if (request !== generation.current) return;
+      if (clipId && useExport) setSavedExportId(clipId);
       const s = res.suggestion;
       const full = acc?.platform === 'x' ? `${s.caption} ${s.hashtags.slice(0, 2).join(' ')}` : `${s.caption}\n\n${s.hashtags.join(' ')}`;
       if (acc) setOverrides((o) => ({ ...o, [acc.id]: { ...o[acc.id], caption: full, ...(acc.platform === 'youtube' ? { title: s.title } : {}) } }));
@@ -170,7 +177,7 @@ export const Composer: React.FC = () => {
     } catch (e: any) {
       toast.error("Couldn't write a caption", e.message);
     } finally {
-      setAiBusy(false);
+      if (request === generation.current) setAiBusy(false);
     }
   }
 
@@ -248,10 +255,11 @@ export const Composer: React.FC = () => {
       const p = res.post;
       if (action === 'schedule') toast.success('Post scheduled', `${fmtDateTime(p.scheduledAt!, tz)} · ${p.targets.map((t) => PLATFORMS[t.platform as PlatformId]?.short).join(', ')}`);
       else if (action === 'now') {
-        if (p.status === 'published') toast.success(`Published to ${p.targets.map((t) => PLATFORMS[t.platform as PlatformId]?.short).join(', ')}`);
+        if (selectedAccounts.every(a=>a.mode==='sandbox')) toast.info('Sandbox only', 'No live post was sent.');
+        else if (p.status === 'published') toast.success(`Published to ${p.targets.map((t) => PLATFORMS[t.platform as PlatformId]?.short).join(', ')}`);
         else if (p.status === 'failed') toast.error('Publishing failed', p.targets.find((t) => t.error)?.error || undefined);
         else toast.info('Publishing…', 'We’ll notify you when it’s live.');
-        if (p.targets.some((t) => t.platform === 'tiktok') && p.status !== 'failed')
+        if (selectedAccounts.some(a=>a.platform==='tiktok'&&a.mode==='live') && p.status !== 'failed')
           toast.info('Sent to TikTok', 'Your video may take a few minutes to process before it appears on your TikTok profile.');
         window.dispatchEvent(new Event('kf:notifications-poll'));
       } else if (action === 'template') {
@@ -296,6 +304,11 @@ export const Composer: React.FC = () => {
   }
 
   const done = async (action: 'draft' | 'schedule' | 'now' | 'template') => {
+    if ((action==='now'||action==='schedule') && selectedAccounts.length) {
+      const targets=selectedAccounts.map(a=>a.platformName+' · '+(a.page||a.username)+' ('+a.mode+')').join('\n');
+      const timing=action==='now'?'now':fmtDateTime(whenMs!,tz);
+      if(!window.confirm('Confirm post '+timing+'\n'+sel.label+'\n\n'+targets))return;
+    }
     if (await submit(action)) closeComposer();
   };
 
@@ -362,7 +375,7 @@ export const Composer: React.FC = () => {
                     <div className="min-w-0 text-xs">
                       <p className="font-semibold truncate">{sel.label || 'Selected media'}</p>
                       <p className="text-zinc-500">
-                        {sel.mediaMeta?.durationSec ? `${Math.round(sel.mediaMeta.durationSec)}s` : ''}
+                        {sel.mediaMeta?.durationSec ? `${Math.round(sel.mediaMeta.durationSec * 10) / 10}s` : ''}
                         {sel.mediaMeta?.width ? ` · ${sel.mediaMeta.width}×${sel.mediaMeta.height}` : ''}
                         {sel.mediaMeta?.bytes ? ` · ${(sel.mediaMeta.bytes / 1048576).toFixed(1)} MB` : ''}
                       </p>
@@ -457,7 +470,7 @@ export const Composer: React.FC = () => {
                 <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
                   <h3 className="text-sm font-bold">Publish to</h3>
                   {accounts.length === 0 ? (
-                    <p className="text-xs text-zinc-500">Connect an account first (⋮ → Connected accounts).</p>
+                    <p className="text-xs text-zinc-500">Connect a live account under Publish → Manage accounts.</p>
                   ) : (
                     <div className="flex flex-wrap gap-2">
                       {accounts.map((a) => {
@@ -475,7 +488,7 @@ export const Composer: React.FC = () => {
                             }`}
                           >
                             <PlatformIcon platform={a.platform} size={18} />
-                            {a.username}
+                            {a.page || a.username} · {a.mode==='sandbox'?'Sandbox':'Live'}
                             {a.status === 'expired' && <span className="text-rose-500">· expired</span>}
                             {on && <CheckCircle2 className="w-3.5 h-3.5 text-[#5b3bb5]" />}
                           </button>
@@ -543,7 +556,7 @@ export const Composer: React.FC = () => {
                       disabled={readOnly}
                       rows={6}
                       value={curCaption}
-                      onChange={(e) => setField('caption', e.target.value)}
+                      onChange={(e) => { generation.current++; setAiBusy(false); setField('caption', e.target.value); }}
                       placeholder={activeAccount ? caption || 'Caption for this platform' : 'Write a caption… #hashtags'}
                       className="w-full p-3 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent text-sm resize-y"
                     />
@@ -554,14 +567,14 @@ export const Composer: React.FC = () => {
                           disabled={aiBusy}
                           className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-[#5b3bb5] to-fuchsia-600 text-white text-xs font-semibold disabled:opacity-60"
                         >
-                          {aiBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />} AI caption
+                          {aiBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />} {aiBusy ? 'Loading caption…' : savedExportId && savedExportId === sel.clipId ? 'Use saved caption' : 'AI caption & hashtags'}
                         </button>
-                        <select value={tone} onChange={(e) => setTone(e.target.value as any)} aria-label="Caption tone" className="px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs">
+                        {(!savedExportId || savedExportId !== sel.clipId) && <select value={tone} onChange={(e) => setTone(e.target.value as any)} aria-label="Caption tone" className="px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs">
                           <option value="hype">Hype</option>
                           <option value="funny">Funny</option>
                           <option value="chill">Chill</option>
                           <option value="pro">Pro</option>
-                        </select>
+                        </select>}
                         <span className="flex items-center gap-1 text-[11px] text-zinc-400 ml-1">
                           <Hash className="w-3 h-3" />
                         </span>
